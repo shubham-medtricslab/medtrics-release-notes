@@ -48,7 +48,7 @@ Q = C.Q
 MAX_RETRY_SCREENS = 12        # per run; the rest are reported with their diagnosis
 MAX_TARGETS = 3               # frames per screen in one retry pass
 NEAR_FLOOR = {1: 0.82, 2: 0.70}
-RETRYABLE = {1: ("other_frame", "offscreen", "covered", "loading", "under_recorded", "near_match"),
+RETRYABLE = {1: ("other_frame", "offscreen", "covered", "loading", "under_recorded", "near_match", "guarded"),
              2: ("loading", "under_recorded", "near_match")}
 WHOLE_SCREEN = ("loading", "under_recorded")      # retried as the whole screen, all its labels
 CAUSES = {
@@ -60,11 +60,13 @@ CAUSES = {
     "unreadable": "was on screen, but the text check could not read it there",
     "near_match": "was not on the page under that exact text",
     "not_found": "was not found on the page",
+    "guarded": "is a button the capture never presses; it was on the page but outside the screenshot",
 }
 REMEDY = {"other_frame": "took a separate screenshot of it", "offscreen": "scrolled to it",
           "covered": "moved it to the middle of the screen", "loading": "waited longer",
           "under_recorded": "recorded the screen again",
-          "near_match": "used the closest text on the page"}
+          "near_match": "used the closest text on the page",
+          "guarded": "scrolled to it and ringed it without pressing it"}
 
 
 def emit(payload):
@@ -129,7 +131,9 @@ def diagnose(calls, items, manifest, pass_n=1, tried=(), out_dir=None):
             base = {"visit_id": vid, "ticket": t, "persona": v["persona"], "surface": v["surface"],
                     "entry": v.get("entry", vid), "step": v.get("step", 0)}
             mine = [s for s in shots if s.get("ticket") == t and vid in (s.get("visit_id"), s.get("of"))]
-            ringed = [s for s in mine if s.get("verified") and s.get("fallback") not in ("heading", "unringed")]
+            ringed = [s for s in mine if s.get("verified")
+                      and (not s.get("guarded") or s.get("label") in labels)   # a guarded button the ticket asked for
+                      and s.get("fallback") not in ("heading", "unringed", "menu")]
 
             def row(cause, label="", retry=False, fallback=False, **kw):
                 rows.append({**base, "label": label, "cause": cause, "retry": retry,
@@ -168,6 +172,17 @@ def diagnose(calls, items, manifest, pass_n=1, tried=(), out_dir=None):
                      and not C.label_hidden(by[l])]
             can = lambda cause, target: (cause in RETRYABLE.get(pass_n, ())           # noqa: E731
                                          and (vid, t, target) not in tried)
+            # A guarded button the ticket talks about (Approve ...) that is on the page but
+            # outside the picture: one extra frame scrolls to it and rings it, unpressed.
+            pressed = {C.click_words(c).strip().lower()
+                       for c in ((calls.get("entries") or {}).get(v.get("entry", vid)) or {}).get("clicks") or []}
+            have_g = {s.get("label") for s in mine if s.get("verified")}
+            off_g = [str(g["t"]) for g in C.guarded_buttons(pr, pressed)
+                     if not g.get("iv") and str(g["t"]) not in have_g
+                     and C.guard_relevant(g["t"], (calls.get("ticket_text") or {}).get(t))]
+            if off_g and not pr.get("ld"):
+                row("guarded", off_g[0], retry=can("guarded", off_g[0]), target=off_g[0],
+                    also=off_g[1:C.GUARD_MAX])
             if ringed:
                 got = {s.get("label") for s in ringed} | {s.get("label_wanted") for s in ringed}
                 rows.append({**base, "label": "", "cause": "captured", "retry": False, "fallback": False,
@@ -193,7 +208,9 @@ def diagnose(calls, items, manifest, pass_n=1, tried=(), out_dir=None):
                     row("unreadable", l, fallback=True, target=l, detail=_where(by[l], pr))
                     continue
                 cause = "covered" if by[l].get("iv") else "offscreen"
-                row(cause, l, retry=can(cause, l), fallback=True, target=l, detail=_where(by[l], pr))
+                # the frame that scrolls to it also rings the screen's other found labels it shows
+                row(cause, l, retry=can(cause, l), fallback=True, target=l, detail=_where(by[l], pr),
+                    also=[x for x in found[1:]])
                 continue
             used = {x[2] for x in tried if x[0] == vid and x[1] == t}
             n = 0
@@ -233,7 +250,7 @@ def build_retry(calls, demo, rows, pass_n):
     cap = C.QUIET_CAP_S if pass_n == 1 else C.QUIET_CAP_MAX_S
     # screen -> targets, in visit order; the per-run limit counts screens
     targets, skipped = {}, []
-    for r in rows:
+    for r in sorted(rows, key=lambda x: x["cause"] == "guarded"):      # stable: guarded-button frames last
         v = by_pos[(r["entry"], r["step"])]
         if C.account_of(v["persona"]) != "main" or v.get("private"):
             skipped.append({**r, "retry": False, "skipped": "needs_signin"})
@@ -251,7 +268,8 @@ def build_retry(calls, demo, rows, pass_n):
             hit = {"key": key, "cause": r["cause"], "labels": {}, "near": {}, "rows": []}
             tl.append(hit)
         if key:
-            hit["labels"].setdefault(r["ticket"], []).append(key)
+            ls = hit["labels"].setdefault(r["ticket"], [])
+            ls += [x for x in [key] + list(r.get("also") or []) if x not in ls]   # the target first: kbs scrolls to it
             if r.get("wanted"):
                 hit["near"][key] = r["wanted"]
         else:                                   # loading: the screen again, all its labels
@@ -278,11 +296,16 @@ def build_retry(calls, demo, rows, pass_n):
               "persona": v["persona"], "surface": v["surface"], "url": v["url"],
               "tickets": list(tgt["labels"]), "labels": {t: list(ls) for t, ls in tgt["labels"].items()},
               "gif": f"{gif_dir}/{rid}.gif", "args": {**v["args"], "labels": flat},
-              "quiet": {**(v.get("quiet") or {}), "cap_s": cap}}
+              "quiet": {**(v.get("quiet") or {}), "cap_s": cap},
+              "screen": v.get("screen") or C.screen_name((calls.get("entries") or {})
+                                                         .get(v.get("entry", v["visit_id"]), {}).get("clicks"),
+                                                         v.get("step", 0))}
         if tgt["near"]:
             rv["near"] = dict(tgt["near"])
         if i == 0 and not rv["step"]:
             rv["nav"] = True                    # this frame's batch navigates: it starts at the top
+            if tgt["cause"] in WHOLE_SCREEN:    # the start page again: keep the top, take its page screenshot
+                rv["top"] = rv["page"] = True
         for k in ("wait_s", "click", "click_args"):
             if k in v:
                 rv[k] = v[k]
@@ -422,10 +445,13 @@ def cmd_ingest_retry(a):
             continue
         timeout = C.FIRST_FILE_TIMEOUT_S if not fetched else C.NEXT_FILE_TIMEOUT_S
         fetched += 1
-        entries, reason = C.safe_ingest_visit(rv, it, calls, demo, out_dir, use_ocr, now,
+        rvv = {**rv, "page_heading": C.start_heading(calls, items, rv)} if rv.get("step") else rv
+        entries, reason = C.safe_ingest_visit(rvv, it, calls, demo, out_dir, use_ocr, now,
                                               a.downloads_dir, timeout)
         pr = C.parse_probe(it.get("probe")) or {}
-        ok = any(e["verified"] for e in entries)
+        want = {l for ls in (rv.get("labels") or {}).values() for l in ls}
+        ok = any(e["verified"] and (not want or e.get("label") in want or e.get("label_wanted") in want
+                                    or rv.get("cause") in WHOLE_SCREEN) for e in entries)
         results[rv["visit_id"]] = {"ok": ok, "reason": reason or ("" if ok else
                                    "still_loading" if pr.get("ld") else
                                    "under_recorded" if C.frame_under_recorded(rv, pr, out_dir)
@@ -474,11 +500,11 @@ def unringed(calls, items, manifest, rows, demo, out_dir, use_ocr, now):
                 continue
         tn = pr.get("tn") or {}
         dom = tn.get("v") if tn.get("v") in ("CLEAR", "REVIEW", "BLOCK") else None
-        ocr = None
+        ocr, ocr_patient = None, []
         if use_ocr:
             try:
-                ocr = Q.screen_frame(str(frame), demo["domain"],
-                                     allow_strings=demo.get("allow_strings") or [])["verdict"]
+                sf = Q.screen_frame(str(frame), demo["domain"], allow_strings=demo.get("allow_strings") or [])
+                ocr, ocr_patient = sf["verdict"], sf.get("patient") or []
             except Exception:                      # noqa: BLE001 - an OCR failure leaves it unscreened
                 ocr = None
         verdicts = [x for x in (dom, ocr) if x]
@@ -494,7 +520,12 @@ def unringed(calls, items, manifest, rows, demo, out_dir, use_ocr, now):
                     "frame_source": "gif" if frame.suffix == ".png" else "disk",
                     "fallback": "unringed", "anchor": F.SCREEN_ANCHOR,
                     "label": str(h.get("t") or v["surface"])[:80], "label_score": 1.0,
-                    "tenant": tenant, "tenant_dom": dom, "tenant_ocr": ocr})
+                    "tenant": tenant, "tenant_dom": dom, "tenant_ocr": ocr,
+                    "screen": v.get("screen") or C.screen_name((calls.get("entries") or {})
+                                                               .get(v.get("entry", vid), {}).get("clicks"),
+                                                               v.get("step", 0)),
+                    "step": v.get("step", 0), "entry": v.get("entry", vid),
+                    **({"patient": C.patient_words(pr, ocr_patient)} if C.patient_words(pr, ocr_patient) else {})})
     return out
 
 
@@ -679,6 +710,8 @@ def build_check(routes, only=()):
                 "portal": (demo.get("portal_label") or {}).get(s["persona"]),
                 "side": demo.get("sidebar_selector", ""), "allow": list(demo.get("allow_strings", [])),
                 "domain": demo["domain"], "labels": [first] if first else []}
+        if demo.get("menu_selector"):
+            args["menu"] = demo["menu_selector"]
         quiet = {"cap_s": min(float(s.get("quiet_cap_s") or C.QUIET_CAP_S), C.QUIET_CAP_MAX_S)}
         if s.get("loader_sel"):
             quiet["ld"] = args["ld"] = ",".join(s["loader_sel"])
@@ -754,8 +787,12 @@ def check_rows(chk, items):
             res = f"first click \"{v['first_click']}\" is not on the page"
         else:
             res = "ok"
+        pt = (pr or {}).get("pt") if isinstance((pr or {}).get("pt"), dict) else {}
+        h = (pr or {}).get("h") if isinstance((pr or {}).get("h"), dict) else {}
         rows.append({"visit_id": v["visit_id"], "persona": v["persona"], "surface": v["surface"],
-                     "url": v["url"], "result": res})
+                     "url": v["url"], "result": res,
+                     "patient": [str(w) for w in pt.get("w") or []],          # every label seen, even one
+                     "heading": str(h.get("t") or "") if pr else ""})
     return rows
 
 
@@ -780,6 +817,15 @@ def cmd_check_report(a):
     md = ["# KB route check", "", f"{len(rows) - len(bad)} of {len(rows)} routes ok.", "",
           "| Route | Persona | Result |", "|---|---|---|"]
     md += [f"| {r['surface']} | {r['persona']} | {r['result']} |" for r in bad + [r for r in rows if r not in bad]]
+    pat = [r for r in rows if r.get("patient")]
+    md += ["", "## Patient-type fields on the start pages", ""]
+    md += ([f"- {r['surface']} ({r['persona']}): {', '.join(r['patient'])}"
+            + (" — would be held" if len(set(r["patient"])) >= C.PATIENT_MIN else "") for r in pat]
+           or ["None seen. (Start pages only: a window behind a click is checked when it is captured.)"])
+    nohead = [r for r in rows if r["result"] == "ok" and not r.get("heading")]
+    if nohead:
+        md += ["", "## Start pages with no heading (their page screenshot has no ring)", ""] + \
+              [f"- {r['surface']} ({r['persona']})" for r in nohead]
     out = Path(a.check).with_name("routes-check-report.md")
     out.write_text("\n".join(md) + "\n")
     print("\n".join(md))

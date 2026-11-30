@@ -132,6 +132,18 @@ def fill_shares(data_plan, placed):
     return _even(n) if n else _even(placed)
 
 
+def _part_tickets(run_dir, scope):
+    """The tickets of one writer file (writer_<scope>.md), from <run>/writer_files.json."""
+    try:
+        files = json.loads((Path(run_dir) / "writer_files.json").read_text())
+    except (OSError, ValueError, TypeError):
+        return []
+    for f in files:
+        if Path(str(f.get("file", ""))).stem == f"writer_{scope}":
+            return list(f.get("tickets") or [])
+    return []
+
+
 def row_shares(r, groups, run_dir, calls, data_plan):
     """{ticket: share} (shares add up to 1, or {} when nothing can be attributed): a writer
     group by each ticket's share, the classifier evenly over the tickets it placed, a retry onto
@@ -147,6 +159,11 @@ def row_shares(r, groups, run_dir, calls, data_plan):
         return fill_shares(data_plan, placed)
     if scope in by_group:
         return ticket_shares(run_dir, by_group[scope])
+    part = re.fullmatch(r"(.+)-\d+", scope)             # one part of a split writer group (0.27.0)
+    if part and part.group(1) in by_group:
+        g = by_group[part.group(1)]
+        mine = _part_tickets(run_dir, scope) or g["tickets"]
+        return ticket_shares(run_dir, {**g, "tickets": [t for t in g["tickets"] if t in mine]})
     if scope.startswith("retry:"):
         return {scope.split(":", 1)[1]: 1.0}
     return {}

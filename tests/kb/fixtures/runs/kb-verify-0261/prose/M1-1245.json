@@ -1,0 +1,20 @@
+{"ticket": "M1-1245",
+ "title": "How to Approve Time Off Requests and See Rotation Overlap and CC Recipients",
+ "steps_heading": "Steps to approve a time off request",
+ "overview": "Time off requests now show you the context you need before you approve them. When a request overlaps a rotation, you can see the rotation and who will be copied on the approval email before you confirm. The request lists also show each description and an attachment count, so you can review requests without opening every row.",
+ "steps": [
+  {"text": "Open **Benefits** from the left navigation menu, then click **Time Off**.", "shot": "s1", "caption": "The Time Off page under Benefits"},
+  {"text": "Open the **Requests** tab to see the time off requests from your learners.", "shot": "s2", "caption": "The Requests tab listing time off requests"},
+  {"text": "Find the request in the list. The description appears under the learner's name, and a paperclip with a number shows when the request has attachments.", "shot": null},
+  {"text": "To read an attachment, click the paperclip to open the details, then click **View** or **Download**.", "shot": "missing"},
+  {"text": "Click **Approve** on the request's row. If the request overlaps a rotation, the approval window shows a collapsed line that starts with CC.", "shot": "missing"},
+  {"text": "Expand the CC line to see the rotation name and dates, then check or clear the supervisors you want copied.", "shot": null},
+  {"text": "Click **Approve & send** to approve the request and email the learner.", "shot": null}],
+ "considerations": [
+  "**Requests without an overlap approve in one click.** If the request does not overlap a rotation, there is no CC step to review.",
+  "**Supervisors are listed once.** Each supervisor appears one time in the CC checklist, and only the supervisors you leave checked are copied. The learner receives the email directly.",
+  "**The approval email names the learner.** The subject and greeting use the learner's full name, and the time off dates appear once. When supervisors are copied, the email leaves out the learner's balance summary.",
+  "**Turning off the approval email changes the button.** The rotation still appears for reference, but the button reads Approve instead of sending, and no CC preview is shown.",
+  "**Rejecting or reversing does not copy supervisors.** Permissions and overlap rules are unchanged."],
+ "conclusion": "You can now approve time off with the rotation and CC recipients in view, and review descriptions and attachments straight from the list. To change who is copied, adjust the checklist before you click Approve & send.",
+ "notes": ["Could not confirm the exact location of the Reject and Delete actions or the label of the approval window from the UI strings, so no picture is used for those steps.", "Learner-side behaviour (My Time Off) is in the ticket but left out because this article is for administrators."]}

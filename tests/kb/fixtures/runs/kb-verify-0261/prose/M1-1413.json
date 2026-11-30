@@ -1,0 +1,20 @@
+{"ticket": "M1-1413",
+ "title": "How to Turn On Multiple Submission Alerts for an Evaluation",
+ "steps_heading": "Steps to set up submission alerts on an evaluation",
+ "overview": "Step 1 of evaluation setup now lets you run more than one submission alert at the same time. You choose one main alert, Automatic, Manual or none, and then add any of the additional alerts, such as Low Score Alerts and Overdue Evaluation Alerts. Each alert has its own recipients.",
+ "steps": [
+  {"text": "Open Step 1 of the evaluation setup and find the **Submission Options** alerts section.", "shot": null},
+  {"text": "To email recipients a PDF link when an evaluation is submitted, select **Automatic Alerts**, then fill in **Who should be notified?** beneath it.", "shot": "s9", "caption": "Automatic Alerts with its recipient field"},
+  {"text": "To let the evaluator decide at submission, select **Manual Alerts** instead. The alert is sent only when the evaluator answers Yes to the prompt.", "shot": "s10", "caption": "Manual Alerts selected"},
+  {"text": "If you do not want a submission alert, select **No submission alert**. This is the default for new evaluations.", "shot": "s11", "caption": "No submission alert selected"},
+  {"text": "Under additional alerts, tick any of **Low Score Alerts**, **Evaluatee Acknowledgement Alert (Disagree Only)** and **Overdue Evaluation Alerts**.", "shot": null},
+  {"text": "For each alert you ticked, fill in its **Who should be notified?** field beneath it.", "shot": null},
+  {"text": "Save the evaluation.", "shot": null}],
+ "considerations": [
+  "**Automatic and Manual cannot be combined.** Choose only one of them, but you can pair either one, or No submission alert, with any additional alerts.",
+  "**Each enabled alert needs a recipient.** An alert without one shows an error in its own section and the evaluation cannot be saved.",
+  "**Unticking an alert turns it off.** Its fields are hidden and the alert becomes inactive.",
+  "**Acknowledgement needs its review settings.** The Evaluatee Acknowledgement Alert cannot be enabled unless both required review settings are on.",
+  "**Existing evaluations keep their alert.** Their current alert, recipients and Manual prompt are unchanged."],
+ "conclusion": "You can now combine alerts, such as low score and overdue, on one evaluation, each with its own recipients. To switch an alert off, untick it and save.",
+ "notes": ["The ticket lists an open question on whether the older No Alerts option stays mutually exclusive with other selections, and the acceptance criteria conflict with the spec (item 13). Interaction between No submission alert and the additional alerts is left out of the article.", "The two required review settings for the acknowledgement alert are not named in the source (shot s14 shows Enable Review Process), so they are not named here.", "The Manual Alerts prompt text is custom; its setup fields were not in the trimmed source."]}

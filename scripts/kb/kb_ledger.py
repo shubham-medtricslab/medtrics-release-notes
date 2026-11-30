@@ -21,6 +21,8 @@ computes the writes; the orchestrator performs the Mem calls.
                   the gather so a done ticket never costs a GitLab call.
   match           Gathered data + catalogue/ledger dumps -> top prior articles per ticket.
   writes          A finished run (run.json from kb_package.py) -> the Mem writes.
+  shot-added      --ticket T --by NAME: a needs-manual-screenshot note -> drafted
+                  (the owner added the picture by hand). One ledger update per ticket.
   seed-legacy     The hand-run pipeline's tickets.json + article drafts -> ledger writes.
   seed-catalogue  A FAQ Content Planner export (kb2.csv) -> catalogue writes.
   enqueue         A posted release's data + summaries -> queue create-writes for
@@ -125,11 +127,15 @@ SEP = " · "
 NONE = "—"
 
 FEATURE_TYPES = ("feature", "critical_feature")
-STATUSES = ("drafted", "partial", "failed", "published", "legacy-draft", "matched")
+MANUAL = "needs-manual-screenshot"            # kb_format.MANUAL_STATUS
+STATUSES = ("drafted", "partial", MANUAL, "failed", "published", "legacy-draft", "matched")
 # Statuses a run skips by default. partial (a draft with missing screenshots)
 # is skipped too: re-drafting it weekly re-spends tokens for shots the demo
 # still cannot show. --retry-partial brings it back once the demo can.
-DONE = ("drafted", "partial", "published", "legacy-draft", "matched")
+# needs-manual-screenshot (0.27.0): every picture the capture can take is there; the rest
+# are windows behind buttons it never presses. It is done: --retry-partial does not bring
+# it back (re-drafting would rewrite approved text and still not get the picture).
+DONE = ("drafted", "partial", MANUAL, "published", "legacy-draft", "matched")
 QUEUE_STATUSES = ("pending", "drained")
 
 FIELD_RE = re.compile(r"^\*\*(?P<key>[^*]+?):\*\*\s*(?P<value>.*)$")
@@ -296,6 +302,7 @@ def render_run_note(run):
            f"**Run:** {run['run_id']}", f"**Date:** {run['date']}",
            f"**Mode:** {run.get('mode') or NONE}",
            f"**Drafted:** {t.get('drafted', 0)}", f"**Partial:** {t.get('partial', 0)}",
+           *([f"**Needs manual screenshot:** {t['manual']}"] if t.get("manual") else []),
            f"**Failed:** {t.get('failed', 0)}", f"**Skipped:** {t.get('skipped', 0)}",
            f"**Left by session expiry:** {', '.join(run.get('left_by_expiry') or []) or NONE}",
            f"**Output:** {run.get('output') or NONE}",
@@ -423,6 +430,24 @@ def ledger_writes(records, ledger, force=False, retry_partial=False):
             writes.append({"action": "create", "collection": "ledger",
                            "title": ledger_title(rec), "content": content})
     return writes
+
+
+def shot_added_write(ticket, ledger, by, date):
+    """The ledger update for `/kb-articles shot-added <ticket> --by <name>`: a note that
+    says needs-manual-screenshot becomes drafted, its Screenshots line saying who added
+    the picture and when. -> (write, "") or (None, why not)."""
+    have = ledger.get(str(ticket).upper())
+    if not have or not have.get("note_id"):
+        return None, f"{ticket} has no ledger note"
+    if have.get("status") != MANUAL:
+        return None, f"{ticket} is '{have.get('status')}', not '{MANUAL}'"
+    rec = {k: v for k, v in have.items() if k not in ("note_id", "version")}
+    rec["status"] = "drafted"
+    shots = re.sub(r",?\s*\d+ to add by hand", "", str(rec.get("screenshots") or "")).strip()
+    rec["screenshots"] = (shots + "; " if shots and shots != NONE else "") + f"manual screenshot added by {by} on {date}"
+    return {"action": "update", "collection": "ledger", "note_id": have["note_id"],
+            "version": have.get("version"), "title": ledger_title(rec),
+            "content": render_ledger_note(rec)}, ""
 
 
 def _summary_map(summaries):
@@ -673,6 +698,27 @@ def cmd_writes(a):
     return 0
 
 
+def cmd_shot_added(a):
+    if not (a.by or "").strip():
+        emit({"ok": False, "action": "shot-added", "error": "--by is required: who added the screenshot"})
+        return 1
+    ledger = ledger_index(load_dump(a.ledger_notes))
+    date = a.date or _dt.date.today().isoformat()
+    writes, refused = [], []
+    for t in [x.strip() for x in a.ticket.split(",") if x.strip()]:
+        w, why = shot_added_write(t, ledger, a.by.strip(), date)
+        if w:
+            writes.append(w)
+        else:
+            refused.append(why)
+    _write_json(a.out, writes)
+    for why in refused:
+        print("not changed: " + why)
+    print(f"shot-added: {len(writes)} ledger update(s)")
+    emit({"ok": not refused, "action": "shot-added", "update": len(writes), "refused": refused})
+    return 0 if not refused else 1
+
+
 def cmd_seed_legacy(a):
     tickets = json.loads(Path(a.tickets).read_text())
     articles = []
@@ -781,6 +827,10 @@ def main(argv=None):
     s.add_argument("--ledger-notes"); s.add_argument("--force", action="store_true")
     s.add_argument("--retry-partial", action="store_true")
     s.add_argument("--out", required=True)
+    s = sub.add_parser("shot-added"); s.add_argument("--ticket", required=True,
+                                                     help="one id, or several comma-separated")
+    s.add_argument("--by", required=True); s.add_argument("--ledger-notes", required=True)
+    s.add_argument("--date"); s.add_argument("--out", required=True)
     s = sub.add_parser("seed-legacy"); s.add_argument("--tickets", required=True)
     s.add_argument("--articles", nargs="+", required=True)
     s.add_argument("--ledger-notes"); s.add_argument("--date")
@@ -802,7 +852,7 @@ def main(argv=None):
     try:
         return {"resolve": cmd_resolve, "index": cmd_index, "since": cmd_since,
                 "pending": cmd_pending, "todo": cmd_todo, "match": cmd_match, "writes": cmd_writes,
-                "seed-legacy": cmd_seed_legacy,
+                "seed-legacy": cmd_seed_legacy, "shot-added": cmd_shot_added,
                 "seed-catalogue": cmd_seed_catalogue, "enqueue": cmd_enqueue,
                 "drain": cmd_drain, "queue-summaries": cmd_queue_summaries}[a.cmd](a)
     except (OSError, json.JSONDecodeError) as e:

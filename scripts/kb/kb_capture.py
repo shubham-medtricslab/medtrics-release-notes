@@ -17,8 +17,10 @@ CURRENT PATH (Claude in Chrome, the owner's own signed-in Chrome):
           it, then the usual settle/probe/export. A click batch has `pick` and
           `act` (with "$X","$Y"). "write_gated" becomes a needs_write screen.
           {"row": true} takes the first link row or clickable <tr> (0.27.0).
-          Per-step labels: start screen = page label + first click text, click
-          screen = the next click's text, last screen = the ticket's labels.
+          Per-step labels: start and middle screens = the next click's text, last
+          screen = the ticket's labels (0.27.0: no URL-derived page label; a start
+          visit carries "top" so kbs never scrolls it, and ingest adds the page's own
+          screenshot: its heading text ringed, role "page"). Each visit has "screen".
           calls.json["accounts"] groups batches by sign-in (main: admin+faculty,
           learner, external); the first batch of an account with a "signin"
           carries needs_signin. --external-link sets the external entries' start
@@ -121,6 +123,7 @@ import datetime as _dt
 import hashlib
 import traceback
 import json
+import math
 import os
 import re
 import secrets
@@ -736,15 +739,35 @@ def fields_source():
 # STARTS with a label of 2+ words / 8+ chars at a word boundary (pm: a prefix match), e.g.
 # M1-1459's modal toggle "Reassign Case Log Reviewer Philip Hayes". Short labels ("No",
 # "View") never prefix-match: "No" would ring "No submission alert".
+# 0.27.0: with several exact matches a control or heading wins over plain text, and plain
+# text over a table cell (kbKind / kbRank); before, the first match in page order won and
+# a label could ring a data row. The result carries the element's kind (k) and how many
+# elements matched (n).
 _FIND_JS = r"""
+var kbKind=function(e){
+var g=function(x,n){return x&&x.getAttribute?x.getAttribute(n):null;};
+var cell=false;
+for(var p=e,i=0;p&&i<6;p=p.parentElement||p.parent,i++){
+var t=String(p.tagName||'').toLowerCase(),c=' '+String(p.className&&p.className.baseVal!==undefined?p.className.baseVal:p.className||'')+' ',r=String(g(p,'role')||'');
+if(t==='button'||r==='button'||(t==='input'&&/^(button|submit)$/.test(String(p.type||'')))||/ btn[ -]/.test(c))return 'button';
+if(r==='tab'||/ nav-link /.test(c))return 'tab';
+if(/^h[1-6]$/.test(t)||t==='legend'||/ (modal-title|card-header|page-h1) /.test(c))return 'heading';
+if(t==='a')return 'link';
+if(t==='label')return 'field';
+if(t==='th')return 'column';
+if(t==='td'||t==='tr'||t==='li')cell=true;
+}
+return cell?'table row':'text';
+};
+var kbRank=function(k){return k==='table row'?2:(k==='text'?1:0);};
 var kbFind=function(l,all,vis,inSb,norm){
 var want=norm(l);
-var pick=function(m){m=m.filter(function(e){return !m.some(function(o){return o!==e&&e.contains(o);});});var ns=m.filter(function(e){return !inSb(e);});return ns[0]||m[0]||null;};
-var e=pick(all.filter(function(e){return String(e.textContent||'').indexOf(l)>=0&&norm(e.innerText)===want&&vis(e);}));
-if(e)return {e:e,pm:false};
+var pick=function(m){m=m.filter(function(e){return !m.some(function(o){return o!==e&&e.contains(o);});});if(!m.length)return null;var best=null,bk='',bs=99;m.forEach(function(e){var k=kbKind(e),s=(inSb(e)?10:0)+kbRank(k);if(s<bs){bs=s;best=e;bk=k;}});return {e:best,k:bk,n:m.length};};
+var r=pick(all.filter(function(e){return String(e.textContent||'').indexOf(l)>=0&&norm(e.innerText)===want&&vis(e);}));
+if(r)return {e:r.e,pm:false,k:r.k,n:r.n};
 if(want.length<__PM_MIN__||want.split(' ').length<2)return null;
-e=pick(all.filter(function(e){if(String(e.textContent||'').indexOf(l)<0||!vis(e))return false;var t=norm(e.innerText);return t.length>want.length&&t.length<=want.length+__PM_EXTRA__&&t.indexOf(want)===0&&/[^A-Za-z0-9]/.test(t.charAt(want.length));}));
-return e?{e:e,pm:true}:null;
+r=pick(all.filter(function(e){if(String(e.textContent||'').indexOf(l)<0||!vis(e))return false;var t=norm(e.innerText);return t.length>want.length&&t.length<=want.length+__PM_EXTRA__&&t.indexOf(want)===0&&/[^A-Za-z0-9]/.test(t.charAt(want.length));}));
+return r?{e:r.e,pm:true,k:r.k,n:r.n}:null;
 };
 """
 PREFIX_MIN_CHARS = 8          # a label shorter than this (or one word) never prefix-matches
@@ -792,6 +815,51 @@ CAND_SEL = ("button,a,[role=button],[role=tab],[role=menuitem],label,legend,summ
 CAND_LEAF_SEL = "b,strong,span,em,td,li,p,dt,dd,div"
 CAND_MAX = 2000
 CAND_MIN = 0.45
+
+# Patient details on a screen (0.27.0). kbPatient(root, D, inSb, norm, seen) -> {w: [labels],
+# b: [x, y, w, h]} or null. A label counts when it is one of Q.PATIENT_LABELS, is followed
+# by a value (the same text "Age: 31", a <dt> with its <dd>, or the first cell of a two-cell
+# table row: the case-review window is <tr><th>Age:</th><td>31</td></tr>), and is in the
+# picture: inside the viewport and not covered. A form control is not a value, so a filter
+# named "Gender" does not count. ingest_visit applies the rule (PATIENT_MIN labels).
+_PATIENT_JS = r"""
+var kbPatient=function(root,D,inSb,norm,seen){
+var PL=__PLABELS__;
+var ANY=new RegExp(PL.map(function(x){return x.split(' ')[0];}).filter(function(x,i,l){return l.indexOf(x)===i;}).join('|'),'i');
+var PR=new RegExp('^('+PL.join('|')+')\\s*:\\s*\\S','i');
+var strip=function(t){return norm(t).replace(/[\s:*]+$/,'').toLowerCase();};
+var ctl=function(e){if(!e)return false;var t=String(e.tagName||'').toLowerCase();if(/^(input|select|textarea)$/.test(t))return true;try{return !!e.querySelector('input,select,textarea,.multiselect,[role=combobox]');}catch(x){return false;}};
+var ws=[],bx=null;
+var add=function(w,e){var r=e.getBoundingClientRect();if(!seen(e,r))return;w=w.toLowerCase();if(ws.indexOf(w)<0)ws.push(w);bx=bx?[Math.min(bx[0],r.left),Math.min(bx[1],r.top),Math.max(bx[2],r.right),Math.max(bx[3],r.bottom)]:[r.left,r.top,r.right,r.bottom];};
+var els=Array.prototype.slice.call(root.querySelectorAll('dt,th,td,label,b,strong,span,div,p,li')).slice(0,6000);
+for(var i=0;i<els.length&&ws.length<6;i++){
+var e=els[i],tc=String(e.textContent||'');
+if(!tc||tc.length>160||!ANY.test(tc)||inSb(e))continue;
+var r0=e.getBoundingClientRect();if(!(r0.width>0&&r0.height>0))continue;
+var t=norm(e.innerText);if(!t||t.length>80)continue;
+var m=PR.exec(t);
+if(m){if(!ctl(e))add(m[1],e);continue;}
+var w=strip(t);if(PL.indexOf(w)<0)continue;
+var tg=String(e.tagName||'').toLowerCase(),val=null;
+if(tg==='dt'){val=e.nextElementSibling;if(val&&String(val.tagName||'').toLowerCase()!=='dd')val=null;}
+else if(tg==='th'||tg==='td'){var row=e.parentElement;if(row&&row.children&&row.children.length===2&&row.children[0]===e)val=row.children[1];}
+else if(tg!=='label'){val=e.nextElementSibling;}
+if(!val||ctl(val))continue;
+var vt=norm(val.innerText);if(!vt||vt.length>60||PL.indexOf(strip(vt))>=0)continue;
+add(w,e);
+}
+if(!ws.length)return null;
+var rd=function(n){return Math.round(n*10)/10;};
+return {w:ws,b:[rd(bx[0]),rd(bx[1]),rd(bx[2]-bx[0]),rd(bx[3]-bx[1])]};
+};
+"""
+PATIENT_MIN = 2           # this many different patient labels with a value = patient details
+
+
+def patient_source():
+    return " ".join(l.strip() for l in _PATIENT_JS.strip().splitlines()) \
+        .replace("__PLABELS__", json.dumps(list(Q.PATIENT_LABELS)))
+
 
 # kbw: wait until the page is quiet (0.26.0). Awaited by javascript_tool after the fixed
 # settle wait: resolves {q:true} once no loader is visible and no node was added or removed
@@ -846,6 +914,7 @@ __FIND__
 var all=Array.prototype.slice.call(D.body.querySelectorAll('*'));
 var iw=W.innerWidth,ih=W.innerHeight;
 var inV=function(e){var r=e.getBoundingClientRect();return r.top>=0&&r.left>=0&&r.bottom<=ih&&r.right<=iw;};
+if(a.top){if(W.scrollY>0)W.scrollTo(0,0);return {s:'top',y:Math.round(W.scrollY)};}
 var fs=[];
 (a.labels||[]).forEach(function(l){var fd=kbFind(l,all,vis,inSb,norm);if(!fd)return;var r=fd.e.getBoundingClientRect();if(r.width<__HID__||r.height<__HID__)return;fs.push({l:l,e:fd.e});});
 if(!fs.length){if(W.scrollY>0)W.scrollTo(0,0);return {s:'top',y:Math.round(W.scrollY)};}
@@ -859,7 +928,9 @@ return {s:'scrolled',l:hit.l,y:Math.round(W.scrollY)};
 
 
 def scroll_source():
-    """kbs as one JS function expression: args {"labels": [...], "side": "<sel>"}."""
+    """kbs as one JS function expression: args {"labels": [...], "side": "<sel>"[, "top": true]}.
+    top (0.27.0, every start page): never scroll down, so the page heading is in the frame;
+    an item lower on the page gets its own frame in a retry pass."""
     src = _SCROLL_JS.replace("__FIND__", find_source()).replace("__HID__", str(HIDDEN_PX))
     return " ".join(l.strip() for l in src.strip().splitlines())
 
@@ -891,12 +962,17 @@ var vis=function(e){var r=e.getBoundingClientRect();return r.width>0&&r.height>0
 var inSb=function(e){try{return !!e.closest(a.side);}catch(x){return false;}};
 var iw=W.innerWidth,ih=W.innerHeight;
 var rd=function(n){return Math.round(n*10)/10;};
-var hb=function(e){var r=e.getBoundingClientRect();return {t:norm(e.innerText),b:[rd(r.left),rd(r.top),rd(r.width),rd(r.height)]};};
+var tbx=function(e){try{var g=D.createRange();g.selectNodeContents(e);var q=g.getBoundingClientRect();if(q.width>0&&q.height>0)return q;}catch(x){}return e.getBoundingClientRect();};
+var seen=function(e,r){if(!(r.left>=0&&r.top>=0&&r.right<=iw&&r.bottom<=ih))return false;var c=D.elementFromPoint(r.left+r.width/2,r.top+r.height/2);return !c||c===e||e.contains(c)||c.contains(e);};
+var hb=function(e){var r=tbx(e);return {t:norm(e.innerText).slice(0,80),b:[rd(r.left),rd(r.top),rd(r.width),rd(r.height)],iv:seen(e,r)};};
 var hv=function(l){return l.filter(function(e){return vis(e)&&norm(e.innerText)&&!inSb(e);});};
 var dt=hv(Array.prototype.slice.call(D.querySelectorAll('.modal-title,[role=dialog] h1,[role=dialog] h2,[role=dialog] h3,.swal2-title')));
-var ht=dt.length?dt[dt.length-1]:hv(Array.prototype.slice.call(D.querySelectorAll('h1,h2')))[0];
 var dls=Array.prototype.slice.call(D.querySelectorAll(__DLG__)).filter(vis);
 var dlg=dls.length?dls[dls.length-1]:null;
+var dh=dlg&&!dt.length?hv(Array.prototype.slice.call(dlg.querySelectorAll('.modal-header h3,.modal-header h4,.modal-header h5')))[0]:null;
+var ht=dt.length?dt[dt.length-1]:(dh||hv(Array.prototype.slice.call(D.querySelectorAll('h1,h2')))[0]);
+var mi=null;
+if(!ht&&a.menu){try{var ms=Array.prototype.slice.call(D.querySelectorAll(a.menu)).filter(function(e){if(!vis(e)||!norm(e.innerText))return false;try{return new URL(String(e.getAttribute('href')||''),location.href).pathname===location.pathname;}catch(x){return false;}});if(ms.length)mi=hb(ms[0]);}catch(x){}}
 var bt=[];
 if(dlg){Array.prototype.forEach.call(dlg.querySelectorAll('button,[role=button],input[type=button],input[type=submit],a.btn'),function(e){if(!vis(e))return;var t=norm(e.innerText||e.value||e.textContent).slice(0,40);if(t&&bt.indexOf(t)<0&&bt.length<8)bt.push(t);});}
 var dx=dlg?norm(dlg.innerText):'';
@@ -916,27 +992,41 @@ var r=e.getBoundingClientRect();
 var t=D.elementFromPoint(r.left+r.width/2,r.top+r.height/2);
 var o={l:l,f:true,t:norm(e.innerText),b:[rd(r.left),rd(r.top),rd(r.width),rd(r.height)],iv:r.left>=0&&r.top>=0&&r.right<=iw&&r.bottom<=ih,oc:t?!(t===e||e.contains(t)||t.contains(e)):false,sb:inSb(e)};
 if(fd.pm)o.pm=true;
+if(fd.k)o.k=fd.k;
+if(fd.n>1)o.n=fd.n;
 return o;
 });
 __BUSY__
 var ld=kbBusy(D,W,__LOADER__,a.ld||'');
+var GW=new RegExp(__GWRITE__,'i');
+var gb=[];
+try{Array.prototype.forEach.call((dlg||D).querySelectorAll('button,[role=button],input[type=button],input[type=submit],a.btn'),function(e){if(gb.length>=8||!vis(e)||inSb(e))return;var t=norm(e.innerText||e.value||'');if(!t||t.length>30||!GW.test(t)||gb.some(function(x){return x.t===t;}))return;var r=e.getBoundingClientRect();if(r.width<__HID__||r.height<__HID__)return;gb.push({t:t,b:[rd(r.left),rd(r.top),rd(r.width),rd(r.height)],iv:seen(e,r)});});}catch(x){}
+__PATIENT__
+var pt=null;
+try{pt=kbPatient(dlg||D.body,D,inSb,norm,seen);}catch(x){pt=null;}
+var vtx=function(){var out=[],k=0;(dlg?[dlg,D.body]:[D.body]).forEach(function(rt){var w=D.createTreeWalker(rt,4,null),nd;while((nd=w.nextNode())&&k<30000){k++;var sv=nd.nodeValue;if(!sv||!/\S/.test(sv))continue;var pe=nd.parentElement;if(!pe)continue;var tg=pe.tagName;if(tg==='SCRIPT'||tg==='STYLE'||tg==='OPTION'||tg==='NOSCRIPT')continue;var r=pe.getBoundingClientRect();if(r.width>0&&r.height>0&&r.bottom>0&&r.right>0&&r.top<ih&&r.left<iw)out.push(sv);}});
+Array.prototype.forEach.call(D.querySelectorAll('select'),function(sl){var r=sl.getBoundingClientRect();if(r.width>0&&r.height>0&&r.bottom>0&&r.top<ih){var o=sl.options&&sl.options[sl.selectedIndex];if(o)out.push(String(o.text||''));}});
+return out.join(' ').replace(/\s+/g,' ');};
 var T=__TENANT__;
 var rx=function(k,g){return new RegExp(T[k][0],T[k][1]+(g?'g':''));};
 var raw=String(D.body.innerText||'');
 Array.prototype.forEach.call(D.querySelectorAll('select'),function(s){if(s.multiple||s.size>1)return;Array.prototype.forEach.call(s.options||[],function(o){var t=String(o.text||'').trim();var i=o.selected||!t?-1:raw.indexOf(t);if(i>=0)raw=raw.slice(0,i)+' '+raw.slice(i+t.length);});});
 a.allow.forEach(function(s){raw=raw.replace(new RegExp(String(s).replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),'gi'),' ');});
-var cased=raw,low=raw.toLowerCase(),k=[],hard=false;
+var vraw=null;
+try{vraw=vtx();a.allow.forEach(function(s){vraw=vraw.replace(new RegExp(String(s).replace(/[.*+?^${}()|[\]\\]/g,'\\$&'),'gi'),' ');});}catch(x){vraw=null;}
+var low=raw.toLowerCase(),k=[],hard=false;
+var vcased=vraw===null?raw:vraw,vlow=vcased.toLowerCase();
 var add=function(n,h){if(k.indexOf(n)<0)k.push(n);if(h)hard=true;};
 var tw={};
 var tws=function(n,w){w=String(w||'').trim().slice(0,40);if(!w)return;var l=tw[n]||(tw[n]=[]);if(l.length<5&&l.indexOf(w)<0)l.push(w);};
 var re=rx('email',true),m2;
 while((m2=re.exec(low))){if(m2[1].toLowerCase().indexOf(String(a.domain).toLowerCase())<0){add('foreign_email_domain',true);tws('foreign_email_domain','@'+String(m2[1]).replace(/[.\-]+$/,''));}}
 var re4=rx('inst',true),m4;
-while((m4=re4.exec(low))){add('institution_string',false);tws('institution_string',m4[0]);if(m4[0]==='')re4.lastIndex++;}
+while((m4=re4.exec(vlow))){add('institution_string',false);tws('institution_string',m4[0]);if(m4[0]==='')re4.lastIndex++;}
 var re5=rx('course',true),m5;
-while((m5=re5.exec(cased))){add('course_codes',false);tws('course_codes',m5[0]);if(m5[0]==='')re5.lastIndex++;}
+while((m5=re5.exec(vcased))){add('course_codes',false);tws('course_codes',m5[0]);if(m5[0]==='')re5.lastIndex++;}
 var re6=rx('disc',true),m6;
-while((m6=re6.exec(low))){add('discipline_word',false);tws('discipline_word',m6[0]);if(m6[0]==='')re6.lastIndex++;}
+while((m6=re6.exec(vlow))){add('discipline_word',false);tws('discipline_word',m6[0]);if(m6[0]==='')re6.lastIndex++;}
 var re2=rx('slug',true),m3;
 var STOP=__SLUG_STOP__;var isW=function(w){var c=[w];STOP.strip.forEach(function(p){if(w.indexOf(p)===0)c.push(w.slice(p.length));});if(c.some(function(x){return STOP.words.indexOf(x)>=0;}))return true;for(var i=0;i<STOP.has.length;i++){if(w.indexOf(STOP.has[i])>=0)return true;}if(c.some(function(x){return STOP.stems.concat(STOP.lead).some(function(t){return x.indexOf(t)===0;});}))return true;return w.length>=STOP.typo&&STOP.words.some(function(s){return s.length>=STOP.typo&&d1(w,s);});};
 var d1=function(a,b){if(Math.abs(a.length-b.length)>1)return false;if(a.length>b.length){var t=a;a=b;b=t;}var i=0;while(i<a.length&&a[i]===b[i])i++;return a.slice(i+(a.length===b.length?1:0))===b.slice(i+1);};
@@ -944,7 +1034,7 @@ while((m3=re2.exec(low))){if(!isW(m3[1])){add('tenant_slug',true);tws('tenant_sl
 var nl=0,nls=[],NLR=null;try{NLR=new RegExp('[^\\P{L}\\p{Script=Latin}\\p{Script=Greek}]','u');}catch(x){}
 for(var i=0;i<low.length;i++){var cc=low.charCodeAt(i);if(cc<=0x3FF)continue;var ch=low.charAt(i);if(cc>=0xD800&&cc<=0xDBFF&&i+1<low.length){ch=low.substr(i,2);i++;}if(!NLR||NLR.test(ch)){nl++;if(nls.length<5&&nls.indexOf(ch)<0)nls.push(ch);}}
 if(nl>=__NONLATIN__){add('non_latin_script',true);nls.forEach(function(c){tws('non_latin_script',c);});}
-return {v:a.v,u:location.pathname+location.search,iw:iw,ih:ih,sy:Math.round(W.scrollY||0),dpr:W.devicePixelRatio,nf:nf,labels:labels,h:ht?hb(ht):null,wb:W.__kbBlocked||0,wl:String(W.__kbLast||''),wq:String(W.__kbLastQ||''),wk:String(W.__kbLastSrc||''),bl:(Array.isArray(W.__kbLog)?W.__kbLog:[]).slice(-20),al:W.__kbAllowed||[],saved:W.__kbSaved||null,fields:fl,dlg:dlg?{t:norm(dt.length?dt[dt.length-1].innerText:'').slice(0,80),x:dx.slice(0,160),bt:bt}:null,ld:ld,tn:{v:hard?'BLOCK':(k.length?'REVIEW':'CLEAR'),k:k},tw:tw};
+return {v:a.v,u:location.pathname+location.search,iw:iw,ih:ih,sy:Math.round(W.scrollY||0),dpr:W.devicePixelRatio,nf:nf,labels:labels,h:ht?hb(ht):null,mi:mi,gb:gb,pt:pt,wb:W.__kbBlocked||0,wl:String(W.__kbLast||''),wq:String(W.__kbLastQ||''),wk:String(W.__kbLastSrc||''),bl:(Array.isArray(W.__kbLog)?W.__kbLog:[]).slice(-20),al:W.__kbAllowed||[],saved:W.__kbSaved||null,fields:fl,dlg:dlg?{t:norm(dt.length?dt[dt.length-1].innerText:'').slice(0,80),x:dx.slice(0,160),bt:bt}:null,ld:ld,tn:{v:hard?'BLOCK':(k.length?'REVIEW':'CLEAR'),k:k},tw:tw};
 })
 """
 
@@ -1311,6 +1401,7 @@ var SN=new RegExp(R.sn,'ig'),NG=new RegExp(R.neg,'i'),SW=new RegExp(R.sw,'i');
 var dng=function(s){if(WD.test(s))return true;SN.lastIndex=0;var m;while((m=SN.exec(s))){if(!NG.test(s.slice(0,m.index)))return true;}return false;};
 var WL=(a.write||[]).map(function(t){return norm(t).toLowerCase();}),NV=__NV__;
 var no=function(w){throw new Error('KB_CLICK_REFUSED:'+w);};
+if(__TOO_BIG__)no('window_too_large');
 __ALLOW__
 var inSb=function(e){try{return !!e.closest(a.side);}catch(x){return false;}};
 var vis=function(e){var r=e.getBoundingClientRect();return r.width>0&&r.height>0;};
@@ -1448,6 +1539,7 @@ __GUARD__
 __KBA__
 var norm=function(s){return String(s||'').replace(/\s+/g,' ').trim();};
 var no=function(w){throw new Error('KB_CLICK_REFUSED:'+w);};
+if(__TOO_BIG__)no('window_too_large');
 var want=norm(a.option).toLowerCase();
 if(!want)throw new Error('KB_CLICK_NOTFOUND:option');
 var WD=new RegExp(R.wd,'i'),SN=new RegExp(R.sn,'ig'),NG=new RegExp(R.neg,'i');
@@ -1467,6 +1559,35 @@ return {ok:true,x:Math.round(x),y:Math.round(y),label:norm(el.innerText||el.text
 """
 
 
+# The click tool addresses the page through a picture of it. A window larger than that
+# picture's limit is scaled down first, and then the point kbclick returns (CSS pixels) is
+# not the point the click lands on: on a 2560 x 1289 window the frame was 1558 x 784, and a
+# click meant for the "Requests" tab landed 230 px away, on an element nobody had checked
+# (run kb-verify-0270). So kbclick / kbopt refuse to hand out a point at all
+# (`window_too_large`) when the viewport would be scaled. The limit, read off that run: at
+# most FRAME_MAX_EDGE px on either side and at most FRAME_MAX_PATCHES squares of
+# FRAME_PATCH px (2560 x 1289 -> 56 x 28 = 1568 squares). The usual capture window
+# (1536 x 639, 55 x 23 = 1265) is well inside it.
+FRAME_MAX_EDGE = 1568
+FRAME_PATCH = 28
+FRAME_MAX_PATCHES = 1568
+
+
+def window_too_large(iw, ih):
+    """Python mirror of the kbclick / kbopt check: True when a click point in CSS pixels
+    would not be the point the click tool hits."""
+    try:
+        iw, ih = float(iw), float(ih)
+    except (TypeError, ValueError):
+        return False
+    return (iw > FRAME_MAX_EDGE or ih > FRAME_MAX_EDGE
+            or math.ceil(iw / FRAME_PATCH) * math.ceil(ih / FRAME_PATCH) > FRAME_MAX_PATCHES)
+
+
+TOO_BIG_JS = (f"W.innerWidth>{FRAME_MAX_EDGE}||W.innerHeight>{FRAME_MAX_EDGE}||"
+              f"Math.ceil(W.innerWidth/{FRAME_PATCH})*Math.ceil(W.innerHeight/{FRAME_PATCH})>{FRAME_MAX_PATCHES}")
+
+
 def _sel_json():
     return json.dumps({"grp": GROUP_SEL, "dlg": DIALOG_SEL, "opt": OPTION_SEL})
 
@@ -1475,7 +1596,7 @@ def click_source(reads=()):
     """kbclick as one JS function expression (evaluates to a function)."""
     src = _CLICK_JS.replace("__ALLOW__", ALLOW_JS).replace("__KBA__", KBA_JS).replace("__RX__", json.dumps(CLICK_RX)).replace("__SEL__", _sel_json()).replace("__NV__", json.dumps(list(NAMED_VERB_OK))) \
                    .replace("__GUARD__", guard_source(reads)).replace("__TTL__", str(ALLOW_TTL_S * 1000))
-    src = src.replace("__TOK__", ARM_TOKEN)
+    src = src.replace("__TOK__", ARM_TOKEN).replace("__TOO_BIG__", TOO_BIG_JS)
     return " ".join(l.strip() for l in src.strip().splitlines())
 
 
@@ -1483,7 +1604,7 @@ def option_source(reads=()):
     """kbopt as one JS function expression: args {"option": "<exact text>"} ->
     {ok,x,y,label} of the visible option in an open listbox/dropdown/menu."""
     src = _OPT_JS.replace("__KBA__", KBA_JS).replace("__TOK__", ARM_TOKEN).replace("__RX__", json.dumps(CLICK_RX)).replace("__SEL__", _sel_json()) \
-                 .replace("__GUARD__", guard_source(reads))
+                 .replace("__GUARD__", guard_source(reads)).replace("__TOO_BIG__", TOO_BIG_JS)
     return " ".join(l.strip() for l in src.strip().splitlines())
 
 
@@ -1537,6 +1658,9 @@ def probe_source(reads=()):
                    .replace("__FIND__", find_source()) \
                    .replace("__LOADER__", json.dumps(LOADER_SEL)) \
                    .replace("__BUSY__", busy_source()) \
+                   .replace("__PATIENT__", patient_source()) \
+                   .replace("__GWRITE__", json.dumps(GUARD_BUTTON_RX)) \
+                   .replace("__HID__", str(HIDDEN_PX)) \
                    .replace("__CAND__", json.dumps(CAND_SEL)).replace("__CAND_LEAF__", json.dumps(CAND_LEAF_SEL)).replace("__CAND_MAX__", str(CAND_MAX)) \
                    .replace("__CAND_MIN__", str(CAND_MIN)) \
                    .replace("__DLG__", json.dumps(DIALOG_SEL)) \
@@ -1623,8 +1747,10 @@ def _quiet(visit):
 def _scroll(visit):
     """kbs before the hover: the label the shot needs is in the last frame (no frame itself)."""
     args = visit.get("args") or {}
-    return _act("javascript_tool", action="javascript_exec",
-                text=stub({"labels": list(args.get("labels") or []), "side": args.get("side", "")}, KBS_KEY))
+    a = {"labels": list(args.get("labels") or []), "side": args.get("side", "")}
+    if visit.get("top"):
+        a["top"] = True
+    return _act("javascript_tool", action="javascript_exec", text=stub(a, KBS_KEY))
 
 
 def visit_actions(base_url, visit, demo):
@@ -1702,19 +1828,61 @@ def page_label(url):
 
 
 def step_labels(clicks, step, page, last):
-    """Labels the screen after `step` clicks should show. Start screen: the page's
-    menu label + the first click's text; a middle screen: the NEXT click's text (the
-    button the reader presses next, ringed); the last screen: `last` (the ticket's
-    inputs labels). No clicks: `last`, as before."""
+    """Labels the screen after `step` clicks should show. Start and middle screens: the
+    NEXT click's text (the button the reader presses next, ringed); the last screen:
+    `last` (the ticket's inputs labels). No clicks: `last`. `page` (the URL-derived page
+    name) is no longer searched for (0.27.0): "Time Off" ringed an account row and "Logs"
+    a breadcrumb. The start page's own screenshot rings its heading instead (page_shots)."""
     if not clicks:
         return list(last)
     nxt = clicks[step] if step < len(clicks) else None
-    nxt_text = [nxt.get("text") or nxt.get("check")] if nxt and (nxt.get("text") or nxt.get("check")) else []
-    if step == 0:
-        return ([page] if page else []) + nxt_text
     if nxt is None:
         return list(last)
-    return nxt_text
+    return [nxt.get("text") or nxt.get("check")] if (nxt.get("text") or nxt.get("check")) else []
+
+
+def click_words(c):
+    """How a click reads in a sentence: its text, the ticked box, or "the first row"."""
+    c = c if isinstance(c, dict) else {"text": c}
+    return "the first row" if c.get("row") else str(c.get("check") or c.get("text") or "")
+
+
+def screen_name(clicks, step):
+    """A stable name for the screen after `step` clicks of an entry: "start page", or
+    "after pressing Submit > Proceed without date". It tells the writer where a
+    screenshot is from and keys the owner's remembered patient-details answer."""
+    if not step:
+        return "start page"
+    return "after pressing " + " > ".join(click_words(c) for c in list(clicks or [])[:step])
+
+
+TICKET_TEXT_MAX = 4000
+GUARD_MAX = 3             # guarded buttons ringed per screen and ticket
+
+
+def ticket_text(inp):
+    """A ticket's words, lower-case, for guard_relevant (capped)."""
+    inp = inp or {}
+    parts = [inp.get("title"), inp.get("client_title"), inp.get("client_summary"), inp.get("description"),
+             inp.get("acceptance_criteria")] + list(inp.get("ui_strings") or []) + list(inp.get("labels") or [])
+    return " ".join(" ".join(str(x).split()) for x in parts if x).lower()[:TICKET_TEXT_MAX]
+
+
+def guard_relevant(button, text):
+    """True when the ticket names this guarded button: the button's whole text stands in
+    the ticket's text as words of their own ("Approve" in "staff approve time off"; not in
+    "approver" or "approval emails"). A looser rule (word stems) ringed Reject and Approve
+    for a ticket about reassigning an approver, and replayed three clicks to do it."""
+    b = " ".join(str(button or "").lower().split())
+    if len(b) < 3:
+        return False
+    return re.search(r"(?<![a-z0-9])" + re.escape(b) + r"(?![a-z0-9])", str(text or "").lower()) is not None
+
+
+# The probe lists a button as guarded when its text STARTS with a write verb as a whole
+# word ("Approve", "Save & Continue", "Delete"); "Submitted Date" (a column's sort button)
+# does not.
+GUARD_BUTTON_RX = r"^(?:" + "|".join(WRITE_VERBS) + r")(?![a-z])"
 
 
 def external_start(link):
@@ -1811,6 +1979,8 @@ def build_calls(plan, inputs, routes, per_batch=3, data_plan=None, external_link
                 "portal": labels_of.get(c["persona"]),
                 "side": demo.get("sidebar_selector", ""),
                 "allow": list(demo.get("allow_strings", [])), "domain": demo["domain"]}
+        if demo.get("menu_selector"):
+            args["menu"] = demo["menu_selector"]
         entries[eid] = {"persona": c["persona"], "surface": c["surface"], "url": url,
                         "tickets": list(c.get("tickets", [])), "session": c.get("session", "unknown"),
                         "clicks": clicks, "write_gated": c.get("write_gated") or ""}
@@ -1845,7 +2015,13 @@ def build_calls(plan, inputs, routes, per_batch=3, data_plan=None, external_link
                  "kind": "click" if step else "start",
                  "persona": c["persona"], "surface": c["surface"], "url": url,
                  "tickets": list(c.get("tickets", [])), "session": c.get("session", "unknown"),
-                 "labels": per_step, "gif": f"{gif_dir}/{vid}.gif", "args": {**args, "labels": flat}}
+                 "labels": per_step, "gif": f"{gif_dir}/{vid}.gif", "args": {**args, "labels": flat},
+                 "screen": screen_name(clicks, step)}
+            if not step and account_of(c["persona"]) == "main" and not private:
+                # the start page stays at the top (its heading is the page screenshot); an item
+                # lower down gets its frame in a retry pass. Retries only run on the main
+                # sign-in, so a learner or external page keeps scrolling to its item as before.
+                v["top"] = True
             if private:
                 v["private"] = True
             if wait is not None:
@@ -1924,6 +2100,7 @@ def build_calls(plan, inputs, routes, per_batch=3, data_plan=None, external_link
     canary_gif = f"{gif_dir}/canary.gif"
     return {"run_id": plan.get("run_id"), "base_url": base, "probe_version": PROBE_VERSION,
             "gif_dir": gif_dir, "install": install_actions(demo, reads), "read_posts": reads,
+            "ticket_text": {t: ticket_text(inputs.get(t)) for e in entries.values() for t in e["tickets"]},
             "visits": visits,
             "entries": entries, "screens": screens, "accounts": accounts,
             "write_visits": write_visits,
@@ -2363,7 +2540,36 @@ def screen_form(probe):
         out["blocked"] = str(probe["wl"])[:120]          # e.g. "POST /api/.../logs_filter_list/"
     if probe.get("ld"):
         out["loading"] = str(probe["ld"])[:60]           # a loader was on screen: shots dropped
+    pw = patient_words(probe)
+    if pw:
+        out["patient"] = pw
+    gb = [str(g.get("t")) for g in probe.get("gb") or [] if isinstance(g, dict) and g.get("t")]
+    if gb:
+        out["guarded"] = gb[:8]
     return out
+
+
+def patient_words(probe, ocr=()):
+    """The patient labels a screen shows with a value, when there are PATIENT_MIN or more
+    (the page probe's and, with OCR on, the picture's); else []."""
+    pt = probe.get("pt") if isinstance(probe.get("pt"), dict) else {}
+    dom = [str(w) for w in pt.get("w") or [] if w]
+    out = []
+    for src in (dom, [str(w) for w in ocr or [] if w]):
+        if len(set(src)) >= PATIENT_MIN:
+            out += [w for w in src if w not in out]
+    return out
+
+
+def start_heading(calls, items, visit):
+    """The heading text of the start page of a visit's entry (from its probe), or ""."""
+    eid = visit.get("entry", visit.get("visit_id"))
+    for v in calls.get("visits") or []:
+        if v.get("entry", v["visit_id"]) == eid and not v.get("step"):
+            pr = parse_probe((items.get(v["visit_id"]) or {}).get("probe")) or {}
+            h = pr.get("h") if isinstance(pr.get("h"), dict) else {}
+            return str(h.get("t") or "")
+    return ""
 
 
 def frame_problem(img_w, img_h, probe):
@@ -2526,71 +2732,174 @@ def ingest_visit(visit, item, calls, demo, out_dir, use_ocr, now,
         scale = im.width / probe["iw"]
         tn = probe.get("tn") or {}
         tenant_dom = tn.get("v") if tn.get("v") in ("CLEAR", "REVIEW", "BLOCK") else None
-        tenant_ocr = None
+        tenant_ocr, ocr_patient, ocr_words = None, [], {}
         if use_ocr and not problem:
-            tenant_ocr = Q.screen_frame(str(dest), demo["domain"],
-                                        allow_strings=demo["allow_strings"])["verdict"]
+            sf = Q.screen_frame(str(dest), demo["domain"], allow_strings=demo["allow_strings"])
+            tenant_ocr, ocr_patient = sf["verdict"], sf.get("patient") or []
+            ocr_words = finding_words(sf.get("findings"))
         by_label = {l.get("l"): l for l in probe["labels"]}
         near = visit.get("near") if isinstance(visit.get("near"), dict) else {}
         entries = []
         host = calls['base_url'].split('//')[-1]
         source = (f"chrome:{host} external-link {now}" if visit.get("private")      # never the link
                   else f"chrome:{host}{probe.get('u', visit['url'])} {now}")
+        eid = visit.get("entry", visit["visit_id"])
+        clicks = ((calls.get("entries") or {}).get(eid) or {}).get("clicks") or []
+        pressed = {click_words(c).strip().lower() for c in clicks}
+        guarded = guarded_buttons(probe, pressed)
+        guard_texts = {str(g["t"]) for g in guarded}
+        tw = probe.get("tw") if isinstance(probe.get("tw"), dict) else {}
+        common = {"persona": visit["persona"], "surface": visit["surface"], "frame": str(dest),
+                  "source": source, "visit_id": visit["visit_id"], "frame_source": frame_source,
+                  "screen": visit.get("screen") or screen_name(clicks, visit.get("step", 0)),
+                  "step": visit.get("step", 0), "entry": eid,
+                  **({"retry": visit["retry"], "of": visit.get("of")} if visit.get("retry") else {})}
+        pw = patient_words(probe, ocr_patient)
+        if pw:
+            common["patient"] = pw                   # held until the owner answers for this screen
+        words = {k: list(v) for k, v in tw.items() if v}
+        for k, v in ocr_words.items():                 # what the text check read in the picture itself
+            words[k] = list(dict.fromkeys(list(words.get(k) or []) + v))[:5]
+        if words:
+            common["tenant_words"] = words
+
+        def ring(label, text, css_box, unread_ok=True, covered=False):
+            """Evidence for a ring on css_box, OCR-checked when OCR is on; None when it cannot be drawn."""
+            x, y, w, h = css_box
+            box = to_image_box({"x": x, "y": y, "width": w, "height": h}, scale)
+            if covered or not box_in_frame(box, im.width, im.height):
+                return None
+            try:
+                crop = Q.verify_crop(im, box, [label])[0] if use_ocr else None
+            except Exception:                        # an OCR failure is a miss, never a crash
+                crop = {"verdict": "MISS", "score": 0.0}
+            return shot_evidence(label, text, box, crop, False, tenant_dom, tenant_ocr, allow_unread=unread_ok)
+
         for tid in visit["tickets"]:
             for label in (visit["labels"].get(tid) or []):
                 pl = by_label.get(label)
                 if not pl or not pl.get("f") or not pl.get("b") or label_hidden(pl):
                     continue
                 ev = None
-                if not problem and not loading:
-                    x, y, w, h = pl["b"]
-                    box = to_image_box({"x": x, "y": y, "width": w, "height": h}, scale)
-                    if pl.get("oc") or not pl.get("iv") or not box_in_frame(box, im.width, im.height):
-                        ev = None                  # off-screen / covered: nothing to crop or ring (Q3)
-                    else:
-                        try:
-                            crop = Q.verify_crop(im, box, [label])[0] if use_ocr else None
-                        except Exception:          # an OCR failure is a miss, never a crash
-                            crop = {"verdict": "MISS", "score": 0.0}
-                        dom_t = str(pl.get("t") or "")
-                        if pl.get("pm") and " ".join(dom_t.split()).startswith(" ".join(label.split())):
-                            dom_t = label          # the probe's prefix match: the DOM text starts with it
-                        # An OCR miss keeps its ring only when OCR was not the last line of
-                        # defence: the element's text is exactly the label (no prefix match)
-                        # and the frame is one frame_under_recorded can judge (a visit that
-                        # navigates). On a click screen a stale frame would go unnoticed.
-                        unread_ok = not pl.get("pm") and (frame_source != "gif" or visit.get("kind") == "start"
-                                                          or bool(visit.get("nav")))
-                        ev = shot_evidence(label, dom_t, box, crop, False,
-                                           tenant_dom, tenant_ocr, allow_unread=unread_ok)
-                entries.append({"ticket": tid, "persona": visit["persona"],
-                                "surface": visit["surface"], "frame": str(dest),
-                                "verified": ev is not None, "source": source,
-                                "visit_id": visit["visit_id"], "sidebar": bool(pl.get("sb")),
-                                "frame_source": frame_source,
+                if not problem and not loading and not pl.get("oc") and pl.get("iv"):
+                    dom_t = str(pl.get("t") or "")
+                    if pl.get("pm") and " ".join(dom_t.split()).startswith(" ".join(label.split())):
+                        dom_t = label          # the probe's prefix match: the DOM text starts with it
+                    # An OCR miss keeps its ring only when OCR was not the last line of
+                    # defence: the element's text is exactly the label (no prefix match)
+                    # and the frame is one frame_under_recorded can judge (a visit that
+                    # navigates). On a click screen a stale frame would go unnoticed.
+                    unread_ok = not pl.get("pm") and (frame_source != "gif" or visit.get("kind") == "start"
+                                                      or bool(visit.get("nav")))
+                    ev = ring(label, dom_t, pl["b"], unread_ok)      # off-screen / covered: nothing to ring (Q3)
+                entries.append({"ticket": tid, **common,
+                                "verified": ev is not None, "sidebar": bool(pl.get("sb")),
+                                **({"kind": str(pl["k"])} if pl.get("k") else {}),
+                                **({"matches": int(pl["n"])} if pl.get("n") else {}),
+                                **({"guarded": True} if label in guard_texts else {}),
                                 **({"label_match": "prefix"} if pl.get("pm") else {}),
                                 **({"label_match": "near", "label_wanted": near[label]} if label in near else {}),
-                                **({"retry": visit["retry"], "of": visit.get("of")} if visit.get("retry") else {}),
                                 **({"reason": why_not} if loading and not problem else {}),
                                 **(ev or {"label": label})})
+        if not problem and not loading and not visit.get("retry"):
+            # Guarded buttons (Approve, Delete, Send ...): ringed where they are in the
+            # picture, never pressed. Only the ones a ticket talks about, GUARD_MAX each.
+            texts = calls.get("ticket_text") or {}
+            for tid in visit["tickets"]:
+                have = {e["label"] for e in entries if e["ticket"] == tid}
+                n = 0
+                for g in guarded:
+                    t = str(g["t"])
+                    if n >= GUARD_MAX or t in have or not g.get("iv") or not guard_relevant(t, texts.get(tid)):
+                        continue
+                    ev = ring(t, t, g["b"], frame_source != "gif" or visit.get("kind") == "start"
+                              or bool(visit.get("nav")))
+                    if ev:
+                        n += 1
+                        entries.append({"ticket": tid, **common, "verified": True, "sidebar": False,
+                                        "kind": "button", "guarded": True, **ev})
         h = probe.get("h") if isinstance(probe.get("h"), dict) else None
+        if (visit.get("kind") == "start" or visit.get("page")) and not problem and not loading:
+            entries += page_shots(visit, probe, common, ring, tenant_dom, tenant_ocr)
         if visit.get("kind") in ("click", "write") and not problem and not loading \
                 and h and h.get("t") and h.get("b"):
-            have = {e["ticket"] for e in entries if e["verified"]}   # an unverified match is no shot
-            x, y, w, hh = h["b"]
-            box = to_image_box({"x": x, "y": y, "width": w, "height": hh}, scale)
-            if not box_in_frame(box, im.width, im.height):
-                have = set(visit["tickets"])   # heading scrolled off (M1-1459: y=-926): no ring to draw
+            have = {e["ticket"] for e in entries if e["verified"]      # an unverified match is no shot
+                    and (not e.get("guarded") or e["label"] in (visit["labels"].get(e["ticket"]) or []))}
+            same = bool(visit.get("page_heading")) and str(h["t"]).strip() == str(visit["page_heading"]).strip()
+            ev = None if same else ring(h["t"], h["t"], h["b"], covered=h.get("iv") is False)
             for tid in visit["tickets"]:
                 if tid in have or not (visit["labels"].get(tid) or []):
                     continue                  # a label was found, or this ticket wants no shot here
-                ev = shot_evidence(h["t"], h["t"], box, None, False, tenant_dom, tenant_ocr)
-                entries.append({"ticket": tid, "persona": visit["persona"],
-                                "surface": visit["surface"], "frame": str(dest),
-                                "verified": True, "source": source,
-                                "visit_id": visit["visit_id"], "sidebar": False,
-                                "frame_source": frame_source, "fallback": "heading", **ev})
+                if ev:
+                    entries.append({"ticket": tid, **common, "verified": True, "sidebar": False,
+                                    "kind": "heading", "fallback": "heading", **ev})
+                elif same and tenant_of(tenant_dom, tenant_ocr) != "BLOCK":
+                    # the same heading as the start page: a second ring on it says nothing
+                    # new, so this screen is shown whole (M1-1245's Requests tab)
+                    entries.append({"ticket": tid, **common, "verified": True, "sidebar": False,
+                                    **screen_shot(h["t"], tenant_dom, tenant_ocr)})
+                # else: heading scrolled off (M1-1459: y=-926): no ring to draw
     return entries, None
+
+
+def shot_key(s):
+    """What makes a shot the same shot when its screen is ingested again."""
+    return (s.get("visit_id"), s.get("ticket"), s.get("label"), s.get("role") or "",
+            s.get("anchor") == F.SCREEN_ANCHOR, s.get("fallback") or "", bool(s.get("verified")))
+
+
+def finding_words(findings):
+    """screen_text findings -> {kind: [words]} (at most 5 short strings per kind)."""
+    out = {}
+    for f in findings or []:
+        v = f.get("value")
+        vals = v if isinstance(v, (list, tuple)) else [v]
+        for x in vals:
+            x = " ".join(str(x).split())[:40]
+            if x and x not in out.setdefault(str(f.get("kind")), []) and len(out[str(f.get("kind"))]) < 5:
+                out[str(f.get("kind"))].append(x)
+    return {k: v for k, v in out.items() if v}
+
+
+def guarded_buttons(probe, pressed=()):
+    """The probe's guarded buttons ({t, b, iv}) that this entry's path does not press."""
+    return [g for g in (probe or {}).get("gb") or []
+            if isinstance(g, dict) and g.get("t") and g.get("b")
+            and re.match(GUARD_BUTTON_RX, str(g["t"]).strip(), re.I)
+            and str(g["t"]).strip().lower() not in pressed]
+
+
+def tenant_of(tenant_dom, tenant_ocr):
+    verdicts = [v for v in (tenant_dom, tenant_ocr) if v]
+    return Q.worst(*verdicts) if verdicts else "REVIEW"
+
+
+def screen_shot(label, tenant_dom, tenant_ocr):
+    """Evidence for a screenshot of the whole screen with nothing ringed."""
+    return {"fallback": "unringed", "anchor": F.SCREEN_ANCHOR, "label": str(label or "")[:80],
+            "label_score": 1.0, "tenant": tenant_of(tenant_dom, tenant_ocr),
+            "tenant_dom": tenant_dom, "tenant_ocr": tenant_ocr}
+
+
+def page_shots(visit, probe, common, ring, tenant_dom, tenant_ocr):
+    """The start page's own screenshot, one per ticket (0.27.0): the heading text ringed;
+    with no heading, the page's entry in the left menu when it is in view (probe `mi`);
+    failing both, the whole page with nothing ringed. Role "page" marks it as the
+    "go to this page" picture."""
+    h = probe.get("h") if isinstance(probe.get("h"), dict) else None
+    mi = probe.get("mi") if isinstance(probe.get("mi"), dict) else None
+    ev, kind, fb = None, "heading", "heading"
+    if h and h.get("t") and h.get("b"):
+        ev = ring(h["t"], h["t"], h["b"], covered=h.get("iv") is False)
+    if ev is None and mi and mi.get("t") and mi.get("b"):
+        ev, kind, fb = ring(mi["t"], mi["t"], mi["b"], covered=mi.get("iv") is False), "menu item", "menu"
+    if ev is None:
+        if tenant_of(tenant_dom, tenant_ocr) == "BLOCK":
+            return []
+        ev, kind, fb = screen_shot((h or {}).get("t") or visit["surface"], tenant_dom, tenant_ocr), "", "unringed"
+    return [{"ticket": tid, **common, "verified": True, "sidebar": False, "role": "page",
+             **({"kind": kind} if kind else {}), **ev, "fallback": fb}
+            for tid in visit["tickets"]]
 
 
 GIF_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*(/[A-Za-z0-9][A-Za-z0-9_-]*)*\.gif")
@@ -2677,7 +2986,11 @@ def _screens_missing(calls, screens, shots):
         if sc.get("reason"):
             for t in sc["tickets"]:
                 missing.setdefault(t, {"reason": sc["reason"], "detail": sc.get("detail", "")})
-    have = {s_["ticket"] for s_ in shots if s_.get("verified")}
+    # the page's own screenshot (its heading) and a ringed guarded button are not the item
+    # the ticket asked for: a ticket that has only those still gets its reason here
+    have = {s_["ticket"] for s_ in shots if s_.get("verified") and s_.get("role") != "page"
+            and not (s_.get("guarded") and s_.get("fallback") is None and s_.get("label") not in
+                     [l for v in calls["visits"] for l in (v.get("labels") or {}).get(s_["ticket"], [])])}
     wanted = {}
     for v in calls["visits"] + (calls.get("write_visits") or []):
         labels = v.get("labels") if isinstance(v.get("labels"), dict) else {}
@@ -2768,7 +3081,8 @@ def cmd_ingest(a):
             timeout = FIRST_FILE_TIMEOUT_S if not fetched else NEXT_FILE_TIMEOUT_S
             if it.get("gif"):
                 fetched += 1
-            entries, reason = safe_ingest_visit(v, it, calls, demo, out_dir, use_ocr, now,
+            vv = {**v, "page_heading": start_heading(calls, items, v)} if step else v
+            entries, reason = safe_ingest_visit(vv, it, calls, demo, out_dir, use_ocr, now,
                                                 a.downloads_dir, timeout)
             if reason is None:
                 ingested.add(vid)
@@ -2837,10 +3151,20 @@ def cmd_ingest(a):
             if (Path(a.downloads_dir) / v["gif"]).is_file():
                 downloads_left.append(v["gif"])
     kept = [s for s in manifest["shots"] if s.get("visit_id") not in ingested]
-    n = max([int(re.sub(r"\D", "", s.get("shot_id", "")) or 0) for s in kept] + [0])
+    # A screen ingested again (recheck, a resumed run) keeps the id each of its shots had:
+    # the writer's prose names shots by id, and 0.27.0 adds new kinds of shot (the page's
+    # own screenshot, guarded buttons) that would otherwise shift every number after them.
+    was = {}
+    for s_ in manifest["shots"]:
+        if s_.get("visit_id") in ingested:
+            was.setdefault(shot_key(s_), s_.get("shot_id"))
+    n = max([int(re.sub(r"\D", "", s.get("shot_id", "")) or 0) for s in manifest["shots"]] + [0])
     for e in new:
-        n += 1
-        kept.append({"shot_id": f"s{n}", **e})
+        sid = was.pop(shot_key(e), None)
+        if not sid:
+            n += 1
+            sid = f"s{n}"
+        kept.append({"shot_id": sid, **e})
     manifest["shots"] = kept
     manifest["screens"] = list(screens.values())
     manifest["missing"] = _screens_missing(calls, manifest["screens"], kept)
@@ -2883,6 +3207,55 @@ def cmd_ingest(a):
     emit({"ok": True, "action": "ingest", "shots": len(new), "verified": verified,
           "visits": len(ingested), "left": 0, "left_reasons": {}, "ocr": use_ocr, **extra})
     return 0
+
+
+def held_screens(shots, routes):
+    """The screens whose screenshots show patient details, with the owner's remembered
+    answer: [{persona, surface, screen, words, frame, tickets, decision}] where decision is
+    "show", "hide" or "ask" (never asked)."""
+    out = {}
+    for s_ in shots or []:
+        if not s_.get("verified") or not s_.get("patient"):
+            continue
+        key = (s_["persona"], s_["surface"], s_.get("screen") or "start page")
+        row = out.setdefault(key, {"persona": key[0], "surface": key[1], "screen": key[2], "words": [],
+                                   "frame": s_.get("frame") or "", "tickets": []})
+        row["words"] += [w for w in s_["patient"] if w not in row["words"]]
+        if s_["ticket"] not in row["tickets"]:
+            row["tickets"].append(s_["ticket"])
+    for key, row in out.items():
+        d = O.patient_decision(routes, *key)
+        row["decision"] = "ask" if d is None else "show" if d else "hide"
+    return list(out.values())
+
+
+def held_question(row):
+    return (f"Screen \"{row['surface']}\", {row['screen']}, shows fictional patient details "
+            f"({', '.join(w.title() for w in row['words'])}). Show it in articles? yes / no")
+
+
+def shot_hidden(shot, routes):
+    return O.shot_hidden(shot, routes)
+
+
+def cmd_held(a):
+    """List the screens that show patient details and what the owner decided for each.
+    A screen never asked about is a question for the owner (asked once, then remembered
+    in kb_overrides.json by `kb_overrides.py answer`). Exit 5 while a question is open."""
+    mp = Path(a.out_dir) / "shots.json"
+    shots = (json.loads(mp.read_text()) if mp.exists() else {}).get("shots") or []
+    rows = held_screens(shots, O.load_routes(a.routes))
+    ask = [r for r in rows if r["decision"] == "ask"]
+    for r in rows:
+        print({"ask": "ASK: " + held_question(r) + f"  (picture: {r['frame']})",
+               "show": f"shown (your earlier answer): {r['surface']}, {r['screen']}",
+               "hide": f"left out (your earlier answer): {r['surface']}, {r['screen']}"}[r["decision"]])
+    if not rows:
+        print("no screen shows patient details")
+    emit({"ok": True, "action": "held", "ask": [{**r, "question": held_question(r)} for r in ask],
+          "shown": sum(1 for r in rows if r["decision"] == "show"),
+          "hidden": sum(1 for r in rows if r["decision"] == "hide")})
+    return 5 if ask else 0
 
 
 def cmd_cleanup(a):
@@ -3021,6 +3394,8 @@ def main(argv=None):
     s.add_argument("--from-run-gifs", action="store_true",
                    help="re-check an existing run: read each GIF from <out-dir>/gifs/<visit_id>.gif "
                         "(already copied), never from Downloads")
+    s = sub.add_parser("held"); s.add_argument("--out-dir", required=True)
+    s.add_argument("--routes", default=str(DEFAULT_ROUTES))
     s = sub.add_parser("cleanup"); s.add_argument("--downloads-dir", required=True)
     s.add_argument("--names-from", required=True)
     s = sub.add_parser("pickup"); s.add_argument("--downloads-dir", required=True)
@@ -3031,7 +3406,7 @@ def main(argv=None):
     try:
         return {"login": cmd_login, "check": cmd_check, "run": cmd_run,
                 "plan-calls": cmd_plan_calls, "route-check-js": cmd_route_check_js,
-                "route-fix": cmd_route_fix, "ingest": cmd_ingest,
+                "route-fix": cmd_route_fix, "ingest": cmd_ingest, "held": cmd_held,
                 "pickup": cmd_pickup, "sweep": cmd_sweep, "cleanup": cmd_cleanup}[a.cmd](a)
     except (OSError, json.JSONDecodeError, KeyError) as e:
         emit({"ok": False, "action": a.cmd, "error": f"{type(e).__name__}: {e}"})

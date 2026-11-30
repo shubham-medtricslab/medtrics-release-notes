@@ -223,7 +223,9 @@ class IngestGif(Base):
     def ingest(self, *extra):
         rc, res, out = run_cli("ingest", "--calls", self.shots / "calls.json", "--raw-dir", self.raw,
                                "--out-dir", self.shots, "--downloads-dir", self.dl, "--no-ocr", *extra)
-        return rc, res, json.loads((self.shots / "shots.json").read_text())["shots"]
+        # the start page's own screenshot (role "page", 0.27.0) has its own tests
+        return rc, res, [s for s in json.loads((self.shots / "shots.json").read_text())["shots"]
+                         if s.get("role") != "page"]
 
     def test_last_frame_copy_then_cleanup(self):
         from PIL import Image
@@ -364,8 +366,9 @@ class OffScreenLabelDoesNotCrashOcr(IngestGif):
         v = next(x for x in self.calls_["visits"] if x["visit_id"] == "v02")
         v = {**v, "labels": {t: [l["l"] for l in labels] for t in v["tickets"]}}
         it = {"visit_id": "v02", "probe": probe_for(labels), "gif": "kb-capture/r1/v02.gif"}
-        return C.ingest_visit(v, it, self.calls_, {"domain": "medtricslab.com", "allow_strings": []},
-                              self.shots, use_ocr, "now", str(self.dl), 0.3)
+        entries, reason = C.ingest_visit(v, it, self.calls_, {"domain": "medtricslab.com", "allow_strings": []},
+                                         self.shots, use_ocr, "now", str(self.dl), 0.3)
+        return [e for e in entries if e.get("role") != "page"], reason
 
     def test_offscreen_and_covered_labels_are_skipped_before_the_crop(self):
         entries, reason = self.ingest_one([lab("Groups", box=(300, 100, 60, 20)),

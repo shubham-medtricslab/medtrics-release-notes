@@ -262,14 +262,38 @@ def screen_text(raw, demo_domain="medtrics.dev", client_names=(), allow_strings=
     return {"verdict": verdict, "findings": findings}
 
 
+# Patient details (0.27.0). The demo site's patients are fictional, but a client must not
+# see a clinical record in a help article by accident: a frame that shows PATIENT_MIN or
+# more of these labels with a value is held until the owner says, once per screen, whether
+# that screen may be shown. Trainee and faculty names and photos are not patient details.
+# The page probe (kb_capture kbPatient) reads the same list from the DOM.
+PATIENT_LABELS = ("patient", "patient name", "patient id", "patient age", "patient gender",
+                  "age", "ethnicity", "race", "gender", "sex", "date of birth", "dob", "mrn",
+                  "medical record number")
+_PATIENT_RE = re.compile(r"\b(" + "|".join(sorted(PATIENT_LABELS, key=len, reverse=True))
+                         + r")\s*:\s*\S", re.I)
+
+
+def patient_fields(text):
+    """The patient labels written as `label: value` in a text (OCR output, which has no
+    line breaks left), lower-case, in order, each once:
+    "Patient Info Age: 31 Ethnicity: asian" -> ["age", "ethnicity"]."""
+    out = []
+    for m in _PATIENT_RE.finditer(str(text or "")):
+        if m.group(1).lower() not in out:
+            out.append(m.group(1).lower())
+    return out
+
+
 def screen_frame(path, demo_domain="medtrics.dev", client_names=(), allow_strings=()):
     """Default deny. A frame is publishable only if nothing client-shaped is on it.
 
     Measured: one run was clean synthetic data (@medtrics.dev, 'Institution 1562',
     'Program 1001'); another showed real-looking course codes and faculty ids.
     It varies per run, so this has to be checked per frame, never assumed."""
-    r = screen_text(_ocr_text(path, lower=False), demo_domain, client_names, allow_strings)
-    return {"file": os.path.basename(path), **r}
+    text = _ocr_text(path, lower=False)
+    r = screen_text(text, demo_domain, client_names, allow_strings)
+    return {"file": os.path.basename(path), **r, "patient": patient_fields(text)}
 
 
 _RANK = {"CLEAR": 0, "REVIEW": 1, "BLOCK": 2}

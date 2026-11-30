@@ -1,0 +1,17 @@
+{"ticket": "M1-1459",
+ "title": "How to Reassign the Reviewer on a Pending Case Log",
+ "steps_heading": "Steps to reassign a case log reviewer",
+ "overview": "When the faculty member assigned to review a case log is unavailable, the log can stall in a pending state. Program administrators, and people with the manage case logs for sites permission, can now move the log to a different reviewer directly from the case log. The log is not voided or recreated, and the new reviewer picks up the pending approval.",
+ "steps": [
+  {"text": "Open **Cases** from the left navigation menu, then click **Logs**.", "shot": "s4", "caption": "The case logs list"},
+  {"text": "Find the pending case log and click **View** on its row.", "shot": "s7", "caption": "The View action on a case log row"},
+  {"text": "In the **Case Log Reviewer** section, check the faculty member currently assigned.", "shot": null},
+  {"text": "Choose a different faculty member from the dropdown in the **Reassign Case Log Reviewer** section.", "shot": "s8", "caption": "Choosing a new reviewer for the case log"},
+  {"text": "Click **Submit** to save the new reviewer.", "shot": "s13", "caption": "Saving the reviewer change"}],
+ "considerations": [
+  "**The section only appears for people who qualify.** You see it if you are a program administrator, or if you hold the manage case logs for sites permission for that site, and only while the log has not yet been reviewed.",
+  "**Only the reviewer changes.** The status, timestamps, answers and the trainee's submission stay as they are.",
+  "**The log moves between reviewers' lists.** It appears in the new reviewer's list of case logs awaiting review and drops off the previous reviewer's list.",
+  "**A history is kept.** The case log also shows a Case Log History section listing status changes and reviewer changes."],
+ "conclusion": "A pending case log no longer has to wait for an unavailable reviewer or for a full administrator. To correct a choice, reopen the log while it is still unreviewed and assign a different reviewer.",
+ "notes": ["The exact left navigation path and the label of the save button are inferred from the shot labels (Logs, Submit); please confirm.", "The ticket text on sites covered only partly by a permission is cut off, so that behaviour is not described."]}

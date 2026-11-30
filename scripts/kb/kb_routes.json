@@ -34,7 +34,8 @@
    "faculty": "Personal"
   },
   "home_portal": "admin",
-  "sidebar_selector": "nav, aside, .sidebar, #sidebar, [class*=sidebar]"
+  "sidebar_selector": "nav, aside, .sidebar, #sidebar, [class*=sidebar]",
+  "menu_selector": "#left-nav a[href]"
  },
  "personas": {
   "admin": {

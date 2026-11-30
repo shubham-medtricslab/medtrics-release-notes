@@ -65,10 +65,10 @@ class StepLabels(Plan):
     def test_row_then_text_click(self):
         calls, _ = self.go()
         by = {v["visit_id"]: v for v in calls["visits"]}
-        self.assertEqual(by["v02-s0"]["labels"]["M1-465"], ["Sessions"])          # first click is a row
+        self.assertEqual(by["v02-s0"]["labels"]["M1-465"], [])                    # first click is a row
         self.assertEqual(by["v02-s1"]["labels"]["M1-465"], ["Add schedule"])       # the next button
         self.assertEqual(by["v02-s2"]["labels"]["M1-465"], ["Date", "Notify Participants?"])   # last: inputs
-        self.assertEqual(by["v02-s0"]["args"]["labels"], ["Sessions"])
+        self.assertEqual(by["v02-s0"]["args"]["labels"], [])
         self.assertEqual(by["v02-s1"]["args"]["labels"], ["Add schedule"])
         self.assertTrue(by["v02-s1"]["click_args"]["row"])                          # clicks[0] is the row
         self.assertEqual(by["v02-s1"]["click_args"]["pa"]["labels"], [])
@@ -79,7 +79,7 @@ class StepLabels(Plan):
              "clicks": [{"text": "Scheduling"}, {"text": "Add schedule"}, {"text": "Edit"}]}]}
         calls, _ = self.go(plan, inputs={"M1-1": {"labels": ["Save"]}})
         got = [v["labels"]["M1-1"] for v in calls["visits"]]
-        self.assertEqual(got, [["Sessions", "Scheduling"], ["Add schedule"], ["Edit"], ["Save"]])
+        self.assertEqual(got, [["Scheduling"], ["Add schedule"], ["Edit"], ["Save"]])
 
     def test_entries_without_clicks_keep_the_ticket_labels(self):
         calls, _ = self.go()
@@ -91,7 +91,7 @@ class StepLabels(Plan):
             {"persona": "admin", "surface": "S", "url": SESS, "tickets": ["M1-1", "M1-2"],
              "clicks": [{"text": "Add"}]}]}
         calls, _ = self.go(plan, inputs={"M1-1": {"labels": ["A"]}, "M1-2": {"labels": ["B", "A"]}})
-        self.assertEqual(calls["visits"][0]["labels"], {"M1-1": ["Sessions", "Add"], "M1-2": ["Sessions", "Add"]})
+        self.assertEqual(calls["visits"][0]["labels"], {"M1-1": ["Add"], "M1-2": ["Add"]})
         self.assertEqual(calls["visits"][1]["labels"], {"M1-1": ["A"], "M1-2": ["B", "A"]})
         self.assertEqual(calls["visits"][1]["args"]["labels"], ["A", "B"])
 
@@ -391,9 +391,9 @@ class HeadingFallback(Plan):
     def test_click_screens_without_a_label_use_the_heading(self):
         calls = json.loads((self.shots / "calls.json").read_text())
         self.assertEqual({v["visit_id"]: v["labels"]["M1-465"] for v in calls["visits"]},
-                         {"v01-s0": ["Sessions"], "v01-s1": ["Add schedule"],
+                         {"v01-s0": [], "v01-s1": ["Add schedule"],
                           "v01-s2": ["Date", "Notify Participants?"]})
-        m = self.run_ingest([self.item("v01-s0", probe_for([lab("Sessions")])),
+        m = self.run_ingest([self.item("v01-s0", probe_for([], h={"t": "Sessions", "b": [210, 104, 120, 34]})),
                              self.item("v01-s1", probe_for([], h=self.H)),
                              self.item("v01-s2", probe_for([], h=self.H))])
         got = {s_["visit_id"]: s_ for s_ in m["shots"]}
@@ -403,14 +403,16 @@ class HeadingFallback(Plan):
                          ("dom_box", "Add schedule", "heading", "M1-465", True))
         self.assertEqual(e["dom_box"], list(C.to_image_box({"x": 100, "y": 80, "width": 300, "height": 30}, 1)))
         self.assertIn(e["anchor"], F.DRAFT_ONLY_ANCHORS)               # G3 refuses it on publish
-        self.assertNotIn("fallback", got["v01-s0"])
+        # the start page: its heading text ringed, marked as the page's own screenshot
+        self.assertEqual((got["v01-s0"]["role"], got["v01-s0"]["label"], got["v01-s0"]["fallback"]),
+                         ("page", "Sessions", "heading"))
 
     def test_a_found_label_or_a_start_screen_gets_no_fallback(self):
         m = self.run_ingest([self.item("v01-s0", probe_for([], h=self.H)),            # a start visit: no fallback
                              self.item("v01-s1", probe_for([lab("Add schedule")], h=self.H)),
                              self.item("v01-s2", probe_for([lab("Date")], h=self.H))])
-        self.assertFalse([s_ for s_ in m["shots"] if s_.get("fallback")])
-        self.assertEqual({s_["visit_id"] for s_ in m["shots"]}, {"v01-s1", "v01-s2"})
+        self.assertFalse([s_ for s_ in m["shots"] if s_.get("fallback") and s_.get("role") != "page"])
+        self.assertEqual({s_["visit_id"] for s_ in m["shots"] if s_.get("role") != "page"}, {"v01-s1", "v01-s2"})
 
     def test_no_heading_no_fallback(self):
         m = self.run_ingest([self.item("v01-s1", probe_for([])), self.item("v01-s2", probe_for([], h=None))])

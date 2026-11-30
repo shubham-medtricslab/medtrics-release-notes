@@ -7,8 +7,9 @@ The articles are what goes to Intercom, so they are rendered client-clean (no
 "Generated from" line, no banner, no watermark, no missing-shot marker) and only
 after the owner has looked at every screenshot:
 
-  1. contact-sheet  one numbered thumbnail per candidate screenshot (ticket, step,
-                    tenant verdict and matched words under each) -> contact_sheet.png
+  1. contact-sheet  one numbered thumbnail per candidate screenshot (ticket, step, the
+                    step's sentence, and only the marks the owner must look at; a marked
+                    thumbnail is drawn larger) -> contact_sheet.png
                     (+ contact_sheet.json); the orchestrator shows it to the owner.
   2. confirm        --ok 1,3,4 | all | none  --by "<owner>" sets evidence.tenant_confirmed_by
                     (and the frame's sha256, evidence.tenant_confirmed_sha256) on those
@@ -85,6 +86,37 @@ def file_stem(title):
     return clean[:120] or "article"
 
 
+def manual_steps(spec):
+    """The steps whose picture is to be added by hand (the window behind a button the
+    capture never presses)."""
+    return [s for s in spec["steps"] if s.get("manual_shot") and s.get("missing_shot")]
+
+
+def shots_text(spec):
+    """The screenshot count as the report and the ledger print it: "2 of 3 (missing: 1 —
+    why)", or "2 of 2 captured, 2 to add by hand" when the only gaps are manual ones."""
+    shown, missing, _ = shot_counts(spec)
+    manual = len(manual_steps(spec))
+    other = [m for s_, m in ((s, s.get("missing_shot")) for s in spec["steps"])
+             if m and not s_.get("manual_shot")]
+    hid = sum(1 for s in spec["steps"] if s.get("left_out"))
+    total = shown + len(other)
+    if not (total or manual or hid):
+        return "none"
+    text = f"{shown} of {total}" + (f" (missing: {len(other)} — {other[0]})" if other else "")
+    if manual:
+        text = (f"{shown} of {total} captured" if not other else text) + f", {manual} to add by hand"
+    if hid:
+        text += f", {hid} left out (patient details)"
+    return text
+
+
+def step_text_sha(step):
+    """A short hash of what the owner read under a thumbnail: the step's text and caption."""
+    return hashlib.sha256((str(step.get("text") or "") + "\n" + str(step.get("caption") or ""))
+                          .encode("utf-8")).hexdigest()[:16]
+
+
 def shot_counts(spec):
     shown = sum(1 for s in spec["steps"] if s.get("image"))
     missing = [s["missing_shot"] for s in spec["steps"] if s.get("missing_shot")]
@@ -99,6 +131,7 @@ def shot_counts(spec):
 LEFT_OUT_BLOCK = "tenant screen BLOCK"
 LEFT_OUT_UNCONFIRMED = "not confirmed on the contact sheet"
 LEFT_OUT_CHANGED = "image changed after the owner confirmed it"
+LEFT_OUT_TEXT = "the step's text changed after the owner confirmed its screenshot"
 
 
 def image_sha256(path):
@@ -116,6 +149,13 @@ def confirmed_image_ok(step, specs_dir):
     return bool(want) and want == image_sha256(Path(specs_dir) / step["image"])
 
 
+def confirmed_text_ok(step):
+    """True when the step still reads as it did under the thumbnail the owner confirmed
+    (0.27.0). A confirmation from before the text hash existed has none and passes."""
+    want = (step.get("evidence") or {}).get("tenant_confirmed_text")
+    return not want or want == step_text_sha(step)
+
+
 def finalize_spec(spec, specs_dir=None):
     """The spec as it will be published: every screenshot that is not shippable
     (BLOCK, or not confirmed by the owner) is taken out and parked under the step's
@@ -127,10 +167,11 @@ def finalize_spec(spec, specs_dir=None):
     for i, st in enumerate(spec["steps"], 1):
         changed = bool(st.get("image") and V.shippable(st) and specs_dir is not None
                        and not confirmed_image_ok(st, specs_dir))
-        if st.get("image") and (not V.shippable(st) or changed):
+        reworded = bool(st.get("image") and V.shippable(st) and not confirmed_text_ok(st))
+        if st.get("image") and (not V.shippable(st) or changed or reworded):
             ev = st.get("evidence") or {}
             why = (LEFT_OUT_BLOCK if ev.get("tenant") == "BLOCK" else LEFT_OUT_CHANGED if changed
-                   else LEFT_OUT_UNCONFIRMED)
+                   else LEFT_OUT_TEXT if reworded else LEFT_OUT_UNCONFIRMED)
             st["excluded"] = {"image": st.pop("image"), "evidence": st.pop("evidence", None) or {},
                               "caption": st.pop("caption", ""), "why": why}
             st["missing_shot"] = f"screenshot left out ({why})"
@@ -143,11 +184,9 @@ def _ticket_record(tid, spec, status, files, run_id, date, tokens, group, cost=N
            "run": run_id, "render": "final", "persona": (group or {}).get("persona", "").title()}
     if spec:
         shown, missing, tenant = shot_counts(spec)
-        total = shown + len(missing)
         rec.update(
             title=spec["title"], surface=spec["meta"].get("surface", ""),
-            screenshots=(f"{shown} of {total}" + (f" (missing: {len(missing)} — {missing[0]})"
-                                                  if missing else "")) if total else "none",
+            screenshots=shots_text(spec),
             tenant=" · ".join(f"{k} {v}" for k, v in tenant.items()),
             prior=L.prior_line(spec["meta"].get("prior") or []),
             files=", ".join(files))
@@ -205,7 +244,7 @@ def package(run_dir, groups, specs_dir, out_root, failed_after_retry=(), date=No
             if not ok:
                 status = "failed"
                 r["reason"] = "; ".join(str(f) for f in fails[:3])
-            elif left and status == "drafted":
+            elif left and status in ("drafted", F.MANUAL_STATUS):
                 status = "partial"
         if spec and status != "failed":
             tdir = out / tid
@@ -249,6 +288,7 @@ def package(run_dir, groups, specs_dir, out_root, failed_after_retry=(), date=No
                for r in rows]
     reasons = shot_reasons(groups, run_dir)
     totals = {s: sum(1 for r in rows if r["status"] == s) for s in ("drafted", "partial", "failed")}
+    totals["manual"] = sum(1 for r in rows if r["status"] == F.MANUAL_STATUS)
     totals["skipped"] = len(groups.get("skipped") or [])
     totals["tokens"] = usage.get("total_tokens", 0)
     totals["est_cost_usd"] = usage.get("est_cost_usd")
@@ -260,6 +300,15 @@ def package(run_dir, groups, specs_dir, out_root, failed_after_retry=(), date=No
            "records": records, "left_by_expiry": left, "output": str(out),
            "tickets": ticket_table(requested, rows, groups, out, reasons, costs=cost_of),
            "left_out": {r["ticket"]: r["left_out"] for r in rows if r["left_out"]},
+           "by_hand": {r["ticket"]: [{"step": i, "button": st["manual_shot"]["button"]}
+                                     for i, st in enumerate(r["spec"]["steps"], 1) if st.get("manual_shot")]
+                       for r in rows if r["spec"] and manual_steps(r["spec"])},
+           "not_shown": {r["ticket"]: [{"step": i, "what": st["not_shown"]}
+                                       for i, st in enumerate(r["spec"]["steps"], 1) if st.get("not_shown")]
+                         for r in rows if r["spec"] and any(st.get("not_shown") for st in r["spec"]["steps"])},
+           "hidden": {r["ticket"]: [{"step": i, "why": st["left_out"]}
+                                    for i, st in enumerate(r["spec"]["steps"], 1) if st.get("left_out")]
+                      for r in rows if r["spec"] and any(st.get("left_out") for st in r["spec"]["steps"])},
            "cost": {"est_usd": usage.get("est_cost_usd"), "note": U.COST_NOTE,
                     "input_share": U.INPUT_SHARE, "per_ticket": cost_of},
            "usage": [{"agent": u["agent"], "scope": u["scope"], "model": u["model"],
@@ -280,6 +329,7 @@ def package(run_dir, groups, specs_dir, out_root, failed_after_retry=(), date=No
 DEBUG_DIR = "_debug"
 DEBUG_FILES = ("diagnosis.md", "diagnosis.json", "shots.json", "resume.json", "errors.log",
                "kb_overrides.json", "retry-1.json", "retry-2.json")
+DEBUG_RUN_FILES = ("contact_sheet.json", "writer_files.json")   # from the run folder itself
 
 
 def debug_files(run_dir, out):
@@ -318,6 +368,9 @@ def debug_files(run_dir, out):
                 put(shots / name, name)
         for f in sorted((shots / "raw").glob("*.json")) if (shots / "raw").is_dir() else []:
             put(f, f"raw/{f.name}")
+        for name in DEBUG_RUN_FILES:                        # every mark the sheet did not print, per thumbnail
+            if (Path(run_dir) / name).is_file():
+                put(Path(run_dir) / name, name)
         return done
     except (OSError, ValueError):
         return []
@@ -342,7 +395,7 @@ def private_strings(calls):
     return sorted((x for x in out if len(x) >= 8), key=len, reverse=True)
 
 
-DONE_STATUSES = ("drafted", "partial")
+DONE_STATUSES = ("drafted", "partial", F.MANUAL_STATUS)
 NO_SCREEN_WORDS = "no screen (text only)"
 
 
@@ -391,8 +444,10 @@ def ticket_table(requested, rows, groups, out_dir, reasons=None, costs=None):
                 exts = [e for e in (".docx", ".pdf", ".md") if (Path(out_dir) / t / f"{stem}{e}").exists()]
                 files = f"{t}/{stem} ({', '.join(exts)})"
             why = uncap.get(t.upper())
-            detail = (NO_SCREEN_WORDS if why == NO_SCREEN_WORDS
+            detail = (NO_SCREEN_WORDS if why == NO_SCREEN_WORDS and r["status"] != F.MANUAL_STATUS
                       else "all screenshots" if r["status"] == "drafted"
+                      else f"{F.MANUAL_STATUS_WORDS}: {shots_text(r['spec'])}"
+                      if r["status"] == F.MANUAL_STATUS and r.get("spec")
                       else f"screenshots missing: {why or 'not captured'}")
             table.append({"ticket": t, "done": "done", "files": files, "detail": detail,
                           "cost": U.money((costs or {}).get(t))})
@@ -442,7 +497,9 @@ def summary_md(run, rows, groups, pdf_report, pdf_note, usage, reasons=None):
     t = run["totals"]
     L_ = [f"# KB articles — run {run['run_id']}", "",
           f"{run['date']} · mode {run.get('mode')} · **{t['drafted']} drafted · {t['partial']} partial "
-          f"(screenshots missing) · {t['failed']} failed · {t['skipped']} skipped**", "",
+          f"(screenshots missing)"
+          + (f" · {t['manual']} {F.MANUAL_STATUS_WORDS}" if t.get("manual") else "")
+          + f" · {t['failed']} failed · {t['skipped']} skipped**", "",
           "The articles are client-clean (no banner, watermark or draft line). A screenshot "
           "appears only where the owner confirmed it on the contact sheet "
           "(`tenant_confirmed_by`); a step whose shot was left out keeps its text.", "",
@@ -464,6 +521,22 @@ def summary_md(run, rows, groups, pdf_report, pdf_note, usage, reasons=None):
         L_ += ["", "## Screenshots left out of the articles", ""] + \
               [f"- {t} step {x['step']}: {x['why']} (tenant {x['tenant']})"
                for t, xs in left.items() for x in xs]
+    by_hand = run.get("by_hand") or {}
+    if by_hand:
+        L_ += ["", "## Screenshots to add by hand", "",
+               "The capture rings these buttons but never presses them, so the window behind each "
+               "is not captured. Add the picture, then run `/kb-articles shot-added <ticket> --by <name>`.", ""] + \
+              [f"- {t} step {x['step']}: {F.manual_shot_text(x['button'])}"
+               for t, xs in by_hand.items() for x in xs]
+    not_shown = run.get("not_shown") or {}
+    if not_shown:
+        L_ += ["", "## Not shown on the demo site", "",
+               "The writer found no picture that shows these; the demo data lacks them.", ""] + \
+              [f"- {t} step {x['step']}: {x['what']}" for t, xs in not_shown.items() for x in xs]
+    hidden = run.get("hidden") or {}
+    if hidden:
+        L_ += ["", "## Screenshots held back (patient details)", ""] + \
+              [f"- {t} step {x['step']}: {x['why']}" for t, xs in hidden.items() for x in xs]
     uncap = shot_reasons(groups) if reasons is None else reasons
     if uncap:
         L_ += ["", "## No screenshots possible on the demo", ""] + \
@@ -502,9 +575,33 @@ SHEET_THUMB_W = 380
 SHEET_JSON = "contact_sheet.json"
 
 
+IN_PICTURE_HARD = ("foreign_email_domain", "tenant_slug", "non_latin_script", "known_client_name")
+
+
+def sheet_marks(ev):
+    """(flags, notes) for one screenshot. Flags are what the owner must look at and are
+    printed on the sheet: no ring, a ring placed without a text check. Notes (near match,
+    the screen it is from, a button the capture never presses, patient details shown by an
+    earlier answer) go to contact_sheet.json / _debug only."""
+    flags, notes = [], []
+    if ev.get("anchor") == F.SCREEN_ANCHOR:
+        flags.append("no ring")
+    if ev.get("ocr") == "miss":                 # ring placed from the page, text not read back
+        flags.append("ring not text-checked")
+    if ev.get("label_match") == "near":
+        notes.append(f"near match: {ev.get('label')}")
+    if ev.get("screen"):
+        notes.append(f"from: {ev['screen']}")
+    if ev.get("guarded"):
+        notes.append("a button the capture never presses")
+    if ev.get("patient"):
+        notes.append("patient details, shown by the owner's answer: " + ", ".join(ev["patient"]))
+    return flags, notes
+
+
 def candidates(specs_dir):
     """Every screenshot a spec carries, numbered 1..N in assemble order then step
-    order: [{n, ticket, step, image, tenant, words}]. Failed specs are skipped."""
+    order: [{n, ticket, step, image, tenant, words, text, flag, notes}]. Failed specs are skipped."""
     specs_dir = Path(specs_dir)
     order = [r["ticket"] for r in json.loads((specs_dir / "assemble.json").read_text())
              if r.get("status") != "failed"]
@@ -516,13 +613,11 @@ def candidates(specs_dir):
         for i, st in enumerate(json.loads(p.read_text())["steps"], 1):
             if st.get("image"):
                 ev = st.get("evidence") or {}
-                flag = ("no ring" if ev.get("anchor") == F.SCREEN_ANCHOR
-                        else f"near match: {ev.get('label')}" if ev.get("label_match") == "near"
-                        else "")
-                if ev.get("ocr") == "miss":             # ring placed from the page, text not read back
-                    flag = (flag + " · " if flag else "") + "not OCR-checked"
+                flags, notes = sheet_marks(ev)
                 items.append({"n": len(items) + 1, "ticket": tid, "step": i, "image": st["image"],
-                              "flag": flag,
+                              "flag": " · ".join(flags), "notes": notes,
+                              "text": " ".join(re.sub(r"\*\*", "", str(st.get("text") or "")).split()),
+                              "text_sha": step_text_sha(st),
                               "tenant": ev.get("tenant") or "unscreened",
                               "words": words_text(ev.get("tenant_words")),
                               "confirmed_by": ev.get("tenant_confirmed_by") or "",
@@ -544,43 +639,88 @@ def words_text(words, limit=110):
     return text if len(text) <= limit else text[:limit - 1] + "…"
 
 
+def review_words(text):
+    """The words behind REVIEW as the owner reads them: "discipline_word: dental; course_codes:
+    BIO101" -> "dental, BIO101 (check they are not a real client's)"."""
+    vals = [v.strip() for part in str(text or "").split(";") for v in part.split(":", 1)[-1].split(",") if v.strip()]
+    return (", ".join(dict.fromkeys(vals)) + " (in the picture: check it is not a real client's)") if vals else str(text or "")
+
+
+def sheet_rows(page, cols=None):
+    """Lay a page's items out in rows: a flagged or BLOCK item takes two columns (drawn
+    larger), the rest one. -> [[(item, span), ...], ...]"""
+    cols = cols or SHEET_COLS
+    rows, cur, used = [], [], 0
+    for it in page:
+        span = 2 if (it.get("flag") or it.get("tenant") in ("BLOCK", "REVIEW", "unscreened")) else 1
+        if used + span > cols:
+            rows.append(cur)
+            cur, used = [], 0
+        cur.append((it, span))
+        used += span
+    if cur:
+        rows.append(cur)
+    return rows
+
+
 def render_sheets(items, specs_dir, out):
     """Write the numbered contact sheet(s); returns the PNG paths (a page holds
-    SHEET_PER_PAGE shots; later pages are <stem>-2.png, …)."""
+    SHEET_PER_PAGE shots; later pages are <stem>-2.png, …). Under each thumbnail: its
+    number, ticket and step, the step's sentence, and only the marks the owner must look
+    at (BLOCK, REVIEW with the words in the picture, no ring, ring not text-checked). A
+    marked thumbnail is drawn twice as wide."""
     import textwrap
     from PIL import Image, ImageDraw
     import qa_annotate as A
     out = Path(out)
-    pad, cap_h = 16, 92
+    pad, line_h = 16, 17
     f_n, f_s = A._font(17), A._font(13)
     red = tuple(int(F.RED[i:i + 2], 16) for i in (0, 2, 4))
     paths = []
     pages = [items[i:i + SHEET_PER_PAGE] for i in range(0, len(items), SHEET_PER_PAGE)] or [[]]
     for pi, page in enumerate(pages, 1):
-        thumbs = []
-        for it in page:
-            with Image.open(Path(specs_dir) / it["image"]) as im:
-                im = im.convert("RGB")
-                thumbs.append(im.resize((SHEET_THUMB_W, max(1, round(im.height * SHEET_THUMB_W / im.width))),
-                                        Image.LANCZOS))
-        cell_h = (max((t.height for t in thumbs), default=0)) + cap_h + pad
-        rows = -(-len(page) // SHEET_COLS) or 1
-        sheet = Image.new("RGB", (pad + SHEET_COLS * (SHEET_THUMB_W + pad), pad + rows * cell_h),
-                          (255, 255, 255))
+        laid, y, sheet_w = [], pad, pad + SHEET_COLS * (SHEET_THUMB_W + pad)
+        for row in sheet_rows(page):
+            cells, x = [], pad
+            for it, span in row:
+                w = span * SHEET_THUMB_W + (span - 1) * pad
+                with Image.open(Path(specs_dir) / it["image"]) as im:
+                    im = im.convert("RGB")
+                    th = im.resize((w, max(1, round(im.height * w / im.width))), Image.LANCZOS)
+                block = it["tenant"] == "BLOCK"
+                mark = ("BLOCK — will not ship" if block else
+                        f"REVIEW: {review_words(it['words'])}" if it["tenant"] == "REVIEW" and it.get("words")
+                        else "REVIEW: the text check could not clear this picture; look for a real client's name"
+                        if it["tenant"] in ("REVIEW", "unscreened") else "")
+                mark = " · ".join(x_ for x_ in (mark, (it.get("flag") or "").upper()) if x_)
+                chars = 56 * span
+                text = textwrap.wrap(it.get("text") or "", chars)[:3]
+                if len(textwrap.wrap(it.get("text") or "", chars)) > 3:
+                    text[-1] = text[-1][:chars - 1] + "…"
+                marks = textwrap.wrap(mark, chars)[:2]
+                cells.append((it, th, x, text, marks, block))
+                x += w + pad
+            row_h = max(th.height + 30 + (len(text) + len(marks)) * line_h + pad
+                        for _, th, _, text, marks, _ in cells)
+            laid.append((y, cells))
+            y += row_h
+        sheet = Image.new("RGB", (sheet_w, max(y, pad * 2)), (255, 255, 255))
         d = ImageDraw.Draw(sheet)
-        for k, (it, th) in enumerate(zip(page, thumbs)):
-            x = pad + (k % SHEET_COLS) * (SHEET_THUMB_W + pad)
-            y = pad + (k // SHEET_COLS) * cell_h
-            sheet.paste(th, (x, y))
-            d.rectangle([x - 1, y - 1, x + th.width, y + th.height], outline=(190, 194, 202))
-            block = it["tenant"] == "BLOCK"
-            d.text((x, y + th.height + 6), f"#{it['n']}  {it['ticket']} · step {it['step']}",
-                   font=f_n, fill=red if block else A.INK)
-            verdict = "BLOCK — will not ship" if block else it["tenant"]
-            line = verdict + (f" · {it['flag']}" if it.get("flag") else "") \
-                + (f" · {it['words']}" if it["words"] else "")
-            for j, ln in enumerate(textwrap.wrap(line, 56)[:3]):
-                d.text((x, y + th.height + 30 + j * 17), ln, font=f_s, fill=red if block else F_MIDRGB)
+        for y0, cells in laid:
+            for it, th, x, text, marks, block in cells:
+                sheet.paste(th, (x, y0))
+                d.rectangle([x - 1, y0 - 1, x + th.width, y0 + th.height],
+                            outline=red if (block or marks) else (190, 194, 202), width=2 if marks else 1)
+                ty = y0 + th.height + 6
+                d.text((x, ty), f"#{it['n']}  {it['ticket']} · step {it['step']}",
+                       font=f_n, fill=red if block else A.INK)
+                ty += 24
+                for ln in text:
+                    d.text((x, ty), ln, font=f_s, fill=A.INK)
+                    ty += line_h
+                for ln in marks:
+                    d.text((x, ty), ln, font=f_s, fill=red)
+                    ty += line_h
         path = out if pi == 1 else out.with_name(f"{out.stem}-{pi}{out.suffix}")
         out.parent.mkdir(parents=True, exist_ok=True)
         sheet.save(path)
@@ -633,6 +773,15 @@ def cmd_confirm(a):
     items, specs_dir = sheet["items"], Path(sheet["specs_dir"])
     ok = set(parse_ok(a.ok, items))
     stale = [it for it in items if not it.get("sha256") or it["sha256"] != image_sha256(specs_dir / it["image"])]
+    for tid in {it["ticket"] for it in items}:       # a step reworded since the sheet: the owner read other words
+        try:
+            steps = json.loads((specs_dir / f"{tid}.json").read_text())["steps"]
+        except (OSError, ValueError, KeyError):
+            continue
+        for it in items:
+            if (it["ticket"] == tid and it.get("text_sha") and it not in stale and it["step"] <= len(steps)
+                    and step_text_sha(steps[it["step"] - 1]) != it["text_sha"]):
+                stale.append(it)
     if stale:
         raise ValueError("stale sheet: " + ", ".join(f"#{it['n']} ({it['ticket']} step {it['step']})" for it in stale)
                          + " changed (or the sheet has no image hash) since the contact sheet; "
@@ -652,9 +801,12 @@ def cmd_confirm(a):
             if it["n"] in ok:
                 ev["tenant_confirmed_by"] = a.by.strip()
                 ev["tenant_confirmed_sha256"] = it["sha256"]
+                if it.get("text_sha"):
+                    ev["tenant_confirmed_text"] = it["text_sha"]
             else:
                 ev.pop("tenant_confirmed_by", None)         # the owner's list is the whole truth
                 ev.pop("tenant_confirmed_sha256", None)
+                ev.pop("tenant_confirmed_text", None)
         p.write_text(json.dumps(spec, indent=1, ensure_ascii=False))
     left = [i["n"] for i in items if i["n"] not in ok]
     print(f"confirmed {len(ok)} of {len(items)} screenshots by {a.by.strip()}"
@@ -673,10 +825,11 @@ def cmd_package(a):
         print(line)
     print("Est. cost is an estimate; main-chat tokens not included.")
     t = run["totals"]
-    print(f"wrote {out} · {t['drafted']} drafted · {t['partial']} partial · {t['failed']} failed"
-          + (f" · {pdf_note}" if pdf_note else ""))
+    print(f"wrote {out} · {t['drafted']} drafted · {t['partial']} partial"
+          + (f" · {t['manual']} {F.MANUAL_STATUS_WORDS}" if t.get("manual") else "")
+          + f" · {t['failed']} failed" + (f" · {pdf_note}" if pdf_note else ""))
     emit({"ok": True, "output": str(out), "drafted": t["drafted"], "partial": t["partial"],
-          "failed": t["failed"], "pdf": not pdf_note})
+          "manual": t.get("manual", 0), "failed": t["failed"], "pdf": not pdf_note})
     return 0
 
 

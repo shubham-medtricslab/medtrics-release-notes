@@ -237,7 +237,7 @@ class SheetFlag(unittest.TestCase):
         spec = S.build_spec(prose, [shot], {}, None, specs)
         (specs / "M1-1459.json").write_text(json.dumps(spec))
         (specs / "assemble.json").write_text(json.dumps([{"ticket": "M1-1459", "status": "ok"}]))
-        self.assertEqual([i["flag"] for i in P.candidates(specs)], ["not OCR-checked"])
+        self.assertEqual([i["flag"] for i in P.candidates(specs)], ["ring not text-checked"])
 
 
 class DebugFolder(unittest.TestCase):

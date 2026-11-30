@@ -546,7 +546,8 @@ class Spec(unittest.TestCase):
                                 {"M1-1": [self.shot(), self.shot(shot_id="s2", verified=False)]},
                                 {"M1-1": [{"id": "CX-1", "title": "How to X"}]},
                                 {"M1-2": "no demo data"})
-        self.assertIn("s1 · label", text)
+        self.assertIn("s1 · from:", text)
+        self.assertIn("ringed: \"", text)
         self.assertNotIn("s2 ·", text)
         self.assertIn("Prior articles (list only, do not merge): CX-1 How to X", text)
         self.assertIn("none (no demo data)", text)
@@ -565,7 +566,8 @@ class Spec(unittest.TestCase):
             (d / "p.json").write_text("{}")
             a = types.SimpleNamespace(groups=str(d / "g.json"), inputs=str(d / "i.json"),
                                       priors=str(d / "p.json"), shots=str(d / "s.json"),
-                                      out_dir=str(d / "out"))
+                                      out_dir=str(d / "out"), calls=None, no_images=False,
+                                      routes=str(SP.DEFAULT_ROUTES))
             self.assertEqual(SP.cmd_bundle(a), 0)
             text = (d / "out" / "writer_admin-01.md").read_text()
             self.assertNotIn("no_screen", text)

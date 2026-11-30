@@ -5,6 +5,48 @@ All notable changes to `medtrics-release-notes` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.27.0] - 2026-11-30
+
+0.25.1 to 0.26.1 fixed screenshots that were missing. The first clean run on 0.26.1 showed the next problem: a valid screenshot in the wrong place, and a sentence that did not match its picture. Plan, decisions and the acceptance checklist: `docs/plans/KB-RIGHT-SHOT-PLAN.md`. Built as a pre-release first: it becomes the release only after a Cowork run passes the checklist.
+
+### Changed (KB articles)
+- **The writer looks at the pictures.** `kb_spec.py bundle` draws every usable screenshot with its ring into `candidates/<shot>.jpg`, and the writer opens each one before writing. Each entry says which screen the picture is from, what is ringed and what kind of thing it is (button, tab, heading, table row). A step or caption may name only what is visible in its picture. Before, the writer saw labels only: it described a filter form as a save form and an unselected option as selected. A group with more than 20 pictures is split into several writer calls.
+- **The path to a screen is part of the article.** The presses the capture needed (Submit, Proceed without date, View) are given to the writer as steps the reader must do. `assemble` checks that each press is printed in bold in the step that uses a later screen's picture, or in an earlier one; a miss goes back to the writer like any other gate.
+- **No more page name taken from the URL.** The start page's label was built from its address (`time-off` → "Time Off") and the first element with that text was ringed: an account row on one page, a breadcrumb on another. That label is no longer searched for.
+- **Every start page has its own screenshot.** The heading text is ringed (the text, not the full-width bar). The scroll step keeps a start page at the top; an item lower on the page gets its own frame in the first retry pass, and that frame also rings the neighbouring items it shows. A page with no heading uses its entry in the left menu when that is in view, else the whole page with no ring. A later screen with the same heading as the start page (a tab) is shown whole, not with the same heading ringed again.
+- **The finder prefers controls.** With several exact matches of a label, a button, tab, link or heading wins over plain text, and plain text over a table cell. The kind of element found is recorded and shown to the writer.
+- **REVIEW reasons come from the picture.** Institution words, course codes and discipline words count only when they are in the visible part of the page, so "dental" lower on a page no longer marks four pictures that do not show it. The words are printed next to REVIEW on the contact sheet. Findings that block a screenshot (a foreign email address, a real tenant's short name, non-Latin text) still count anywhere on the page.
+- **Contact sheet.** Under each thumbnail: its number, ticket, step and the step's sentence. Only marks the owner must act on are printed (BLOCK, REVIEW with its words, no ring, ring not text-checked), and a marked thumbnail is drawn twice as wide. Other marks (near match, the screen a picture is from) are in `_debug/contact_sheet.json`. A step reworded after the sheet was made makes the sheet stale, and a confirmed picture whose step text changed is left out.
+
+### Added (KB articles)
+- **Guarded buttons are ringed, never pressed.** Approve, Reject, Delete, Send and the other buttons the click guard refuses are listed by the probe. One that the ticket talks about is ringed as a candidate picture, at most three per screen. If it is on the page but outside the picture, one retry frame scrolls to it. The retry plan holds the path's own clicks only.
+- **`"shot": "manual"`.** For a step about the window behind such a button, the writer names the button. The script accepts it only when the capture ringed that button. The report then says: `the window that opens from "Approve" is not captured (the capture never presses it); add this screenshot by hand`.
+- **Status `needs-manual-screenshot`.** An article whose only missing pictures are those manual ones gets this status instead of `partial`, with the count "2 of 2 captured, 2 to add by hand". `pending` and `--retry-partial` skip it, so approved text is not rewritten. `/kb-articles shot-added <ticket> --by <name>` marks its ledger note `drafted` once the picture is added (one Mem update).
+- **Patient details.** A screen that shows two or more patient-type fields with a value (Age, Ethnicity, Race, Gender, Date of Birth, MRN …) is held. The run asks once per screen, "Screen … shows fictional patient details (…). Show it in articles? yes / no", and keeps the answer in the overrides file (`show_patient`, written only by `kb_overrides.py answer`). Later runs follow it without asking. Until the answer is yes, that screen's pictures are not given to the writer. Nothing is masked or cropped. A filter control named "Gender" does not count, and neither do trainee or faculty names and photos. With OCR on, the picture's text is read for the same fields.
+- **`"lacks"`.** When no picture shows what a step describes, the writer gives the step no picture and says what the demo screen lacks. The report lists these under "Not shown on the demo site".
+- **`check-routes`** also lists the start pages that show patient-type fields and the start pages that have no heading.
+- **Test data.** Run kb-verify-0261 (shots, probe results, the writer's prose) is a fixture: the new path check must reject its M1-1459 article. The patient-details tests are built from the real structure of the demo site's case-review window.
+
+### Fixed (found while checking this build)
+- **Clicks in a large Chrome window landed in the wrong place.** The click tool works on a picture of the page. A large window is scaled down for that picture (2560 x 1289 became 1558 x 784), but the click point came from the page in unscaled pixels. A click meant for the Requests tab landed 230 px away, on an element nobody had checked. The click scripts (`kbclick`, `kbopt`) now refuse to give a point in such a window (`window_too_large`); the report says to make the window smaller. Start pages are still captured. The usual capture window (1536 x 639) is not affected.
+
+### Fixed (found by an independent check of this build)
+- **Patient details seen only by the text check** now hold the unringed fallback screenshot too, not only ringed ones.
+- **Learner and external start pages** still scroll to their item on the first attempt. Only the main sign-in keeps the start page at the top, because only it gets retry frames.
+- **A guarded button the ticket lists as a label** (Delete on the Requests list) counts as captured. The diagnosis no longer says it could not be read.
+- **A retry frame counts as captured only when its own item was ringed**, and retry frames ring no extra guarded buttons.
+- **REVIEW is always marked on the contact sheet**, with the words when there are any, and such a thumbnail is drawn larger. Words read from the picture by the text check are shown too.
+- **In-picture text** is read from the open window first and with spaces collapsed, so the demo site's own names are still recognised.
+- **Cost per ticket** is kept when a writer group is split into parts.
+- **Screenshot ids** tell a heading screenshot from an unread label with the same text.
+- **A start page that was still loading** gets its page screenshot from the retry.
+- **The path check** needs a bold span that is the press itself: "Review" or "View PDF" no longer counts for "View". A `manual` step on a screen held for patient details is left out, not counted as missing. A patient-details answer applies to the persona it was given for.
+
+### Notes
+- A start page keeps its "the screen did not show the labelled item" reason when its only picture is the page screenshot.
+- A screenshot left out by the owner's patient-details answer does not make an article `partial`.
+- The patient-field list is a first version; `check-routes` shows what it matches.
+
 ## [0.26.1] - 2026-11-25
 
 ### Fixed (KB articles, from run kb-20261124-2041, 0.26.0 in Cowork)

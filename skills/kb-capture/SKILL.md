@@ -188,7 +188,7 @@ The capture no longer gets one attempt per screen. Design and decisions:
      The padded crop reads nothing from a small white-on-dark button.
    - An OCR miss on a label the probe reports as in view, uncovered and exact
      (no prefix match) keeps the ring as `dom_box` with `"ocr": "miss"`; the
-     sheet says "not OCR-checked". Only on a visit that navigates (`start`, or
+     sheet says "ring not text-checked". Only on a visit that navigates (`start`, or
      a retry with `nav`), where `frame_under_recorded` can catch a stale frame;
      on a click screen OCR stays the only pixel check, so a miss drops the
      ring. Cause `unreadable` (in frame, no ring) is not retried.
@@ -208,6 +208,66 @@ The capture no longer gets one attempt per screen. Design and decisions:
 the main sign-in with navigate, wait, `kbw` and the probe only.
 `tools/kb_promote_overrides.py <run zip>` turns the learned lines of a run into
 a reviewed change to `kb_routes.json`.
+
+## The right screenshot (0.27.0)
+
+0.25.1 to 0.26.1 fixed screenshots that were missing. The next problem was a
+valid screenshot in the wrong place and a sentence that did not match its
+picture. Plan and decisions: `docs/plans/KB-RIGHT-SHOT-PLAN.md`.
+
+1. **Finder (`kbFind`).** With several exact matches, a control or heading wins
+   over plain text, and plain text over a table cell (`kbKind`, `kbRank`).
+   Elements outside the sidebar selector still come first. Each found label
+   carries `k` (button, tab, heading, link, field, column, table row, text) and
+   `n` (matches, when more than one); both reach the shot (`kind`, `matches`)
+   and the writer.
+2. **Page screenshot.** Every start visit yields one shot with `role: "page"`
+   per ticket: the heading TEXT ringed (the probe's `h.b` is the text's own box
+   from a Range, not the full-width block; `h.iv` says it is in the picture). No
+   heading: the page's entry in the left menu (`demo.menu_selector`,
+   `#left-nav a[href]`, matched by its link address; probe `mi`) when it is in
+   view. Neither: the whole page, no ring. The left menu shows modules, not
+   pages, so the menu branch rarely applies; opening a collapsed menu is not
+   attempted. `kbs` gets `"top": true` on a start visit and never scrolls down;
+   an item lower on the page gets its frame in retry pass 1, and that frame
+   also rings the screen's other found labels it shows (`also`).
+3. **A later screen with the start page's heading** (a tab: Time Off >
+   Requests) is shown whole, with no ring, instead of ringing the same heading
+   again. A dialog's `.modal-header h3/h4/h5` counts as its title.
+4. **Guarded buttons.** The probe lists the visible buttons whose text the click
+   guard refuses (`gb`: text, box, in view; at most 8). A button the ticket
+   names (`guard_relevant`: the button's whole text stands in the ticket's text as
+   words of their own, so "approver" does not count for Approve) is ringed as a shot with `guarded: true`, at most 3 per
+   screen and ticket. One that is on the page but outside the picture gets one
+   retry frame (cause `guarded`): the page is scrolled to it and it is ringed.
+   Nothing is pressed: the retry plan holds the path's own clicks only.
+5. **Patient details.** `kbPatient` reads the open dialog (or the page) for
+   `Q.PATIENT_LABELS` followed by a value: `Label: value` in one text, a `<dt>`
+   with its `<dd>`, or the first cell of a two-cell table row (the case-review
+   window is `<tr><th>Age:</th><td>31</td></tr>`). Only labels inside the
+   viewport and not covered count; a form control is not a value. With OCR on,
+   the frame's text is read for `label: value` pairs too. Two or more labels:
+   every shot of that frame carries `patient: [...]`. `kb_capture.py held` lists
+   such screens; one the owner never answered for is a question (exit 5).
+   `kb_overrides.py answer` saves the answer (`show_patient`, `source: owner`),
+   keyed by persona, surface and screen name ("after pressing Submit > Proceed
+   without date > View"). Until the answer is yes, the screen's shots are not
+   given to the writer. Nothing is masked.
+6. **In-picture REVIEW words.** The soft tenant findings (institution, course
+   code, discipline word) are searched in the text of elements that intersect
+   the viewport, not in the whole page. Hard findings (foreign email domain,
+   tenant slug, non-Latin script) still count anywhere on the page. The words
+   reach the shot as `tenant_words` and the contact sheet prints them.
+7. **Screen names.** Every visit has `screen` ("start page", "after pressing
+   Requests"); shots carry `screen`, `step` and `entry`. `kb_spec.py` uses them
+   to tell the writer where a picture is from and to check the path.
+
+8. **Window size.** `kbclick` and `kbopt` refuse (`window_too_large`) when the
+   viewport is larger than the click tool's frame: more than 1568 px on a side,
+   or more than 1568 squares of 28 px (`window_too_large(iw, ih)`). In such a
+   window the tool scales the page picture down and a point in CSS pixels is no
+   longer where the click lands. Not fixed by scaling the point: the tool's exact
+   rule is read off one run, so the capture fails closed instead.
 
 ## Click visits
 
@@ -359,12 +419,13 @@ The network write guard blocks the request. The capturer never passes
 
 ## Per-step labels
 
-A click entry's screens look for different labels. Start screen: the page's
-menu label (the last non-numeric path segment, title-cased, e.g. `Sessions`) plus
-the first click's text when it is a text click. A click screen: the **next**
-click's text (the button the reader presses next, ringed). The last screen of
-the entry: the ticket's own inputs labels. Entries without clicks keep the
-ticket's labels.
+A click entry's screens look for different labels. Start and middle screens: the
+**next** click's text (the button the reader presses next, ringed). The last
+screen of the entry: the ticket's own inputs labels. Entries without clicks keep
+the ticket's labels. The page name taken from the URL (`time-off` → "Time Off")
+is no longer searched for (0.27.0): it ringed an account row on one page and a
+breadcrumb on another. The start page's own screenshot rings its heading (see
+"The right screenshot").
 
 ## Accounts and sign-in
 

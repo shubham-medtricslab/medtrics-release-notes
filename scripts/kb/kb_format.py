@@ -121,8 +121,16 @@ def missing_reason_text(code, detail=""):
     if detail and code == "tenant_block":
         words = [TENANT_RULE_WORDS.get(k.strip(), k.strip()) for k in str(detail).split(",") if k.strip()]
         return f"{base} ({', '.join(words)})" if words else base
+    if code == "click_refused" and str(detail).strip() == "window_too_large":
+        return WINDOW_TOO_LARGE
     return f"{base} ({detail})" if detail and code in ("click_refused", "click_not_found",
                                                          "request_blocked") else base
+
+
+# kbclick refuses to give a click point in a window the click tool scales down (0.27.0):
+# the click would land somewhere else on the page.
+WINDOW_TOO_LARGE = ("the Chrome window is too large for the capture to click accurately; make it "
+                    "smaller (about 1500 x 750) and run the ticket again")
 
 
 # Tenant-check rule codes -> words for a reader (tenant_block detail).
@@ -132,6 +140,23 @@ TENANT_RULE_WORDS = {
     "known_client_name": "a real client's name",
     "tenant_slug": "a real tenant's name",
 }
+# 0.27.0: a guarded button (Approve, Delete, Send ...) is ringed but never pressed, so the
+# window behind it cannot be captured. A step about that window is a manual screenshot,
+# and an article whose only missing pictures are such steps has its own status: it is
+# finished as far as the capture can take it, and `--retry-partial` leaves it alone.
+MANUAL_STATUS = "needs-manual-screenshot"
+MANUAL_STATUS_WORDS = "needs manual screenshot"
+
+
+def manual_shot_text(button):
+    return (f"the window that opens from \"{button}\" is not captured (the capture never presses it); "
+            "add this screenshot by hand")
+
+
+# A screenshot whose screen shows patient details and that the owner chose not to show.
+LEFT_OUT_PATIENT = "left out by the owner's decision (the screen shows patient details)"
+LEFT_OUT_PATIENT_UNASKED = "held: the screen shows patient details and nobody has said it may be shown"
+
 # The article goes to Intercom as written, so the subtitle names the audience and
 # portal only: no ticket id, no "generated from", no draft state. The suffix is
 # for the CLI's draft preview render, never for the packaged article.

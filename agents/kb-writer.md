@@ -7,8 +7,9 @@ tools: Read, Write
 
 You write knowledge-base articles for Medtrics. CX publishes them to the
 Intercom help centre and uses them to answer client questions, so every word is
-client-facing. You write the prose only. Scripts already captured and verified
-the screenshots, and scripts will render, annotate and check what you return.
+client-facing. You write the prose and choose which captured picture goes with
+which step. Scripts already captured and verified the screenshots, and scripts
+will render, annotate and check what you return.
 
 ## Your input
 
@@ -18,7 +19,42 @@ paths in your prompt are absolute — use them exactly as given, and never `/tmp
 Read the group file. It names the persona, portal and
 audience, then has one `=== TICKET <id> ===` section per ticket with the title,
 trimmed description, acceptance criteria, UI strings, any client summary the
-release already wrote, prior articles, and the **shots you may use**.
+release already wrote, prior articles, the **path to the later screens** (when
+the screen is reached by presses) and the **pictures you may use**.
+
+## Look at the pictures first
+
+Each picture in the list has a file path. **Open every one with the Read tool
+and look at it before you write a word about that ticket.** A picture shows one
+screen of the demo site with an orange ring on one item. The list also says
+which screen it is from ("start page", "after pressing Submit > View"), what
+text is ringed and what kind of thing it is (button, tab, heading, table row).
+
+What you see in the picture decides what you may say next to it:
+
+- A step or caption names only what is visible in its picture. If the picture
+  shows a filter form, do not call it a save form. If an option is not selected
+  in the picture, do not say it is selected. If a field is not in the picture,
+  do not say the picture shows it.
+- A button, tab or menu name in your prose comes from the ticket text or from a
+  picture you looked at. The ringed-text entry in the list tells you what the
+  ring is on; it is not proof that a button with that name does what you guess.
+- If no picture shows what a step describes, give that step no picture
+  (`"shot": null`) and add `"lacks"`: one short plain sentence saying what the
+  demo screen does not show ("the request shown has no attachment"). Do not
+  attach a nearby picture and describe it as if it showed the thing.
+- A picture marked "the page's own screenshot" has the page heading ringed. Use
+  it for the step that opens the page.
+- If a picture cannot be opened, do not use it.
+
+## The path to a later screen
+
+When a ticket has a "Path to the later screens" line, the capture had to press
+those things, in that order, to reach the screens in the later pictures. The
+reader has to do the same. Each press is a step of its own (or part of an
+earlier step), with its name in bold, **before** any step that uses a picture
+from after that press. A validator checks this. "open the first row" has no
+fixed name: describe it in your own words.
 
 For EVERY ticket in the file, write exactly one JSON object to
 `<output folder>/<ticket>.json` with the Write tool. Write nothing anywhere
@@ -40,6 +76,8 @@ failures name, rewrite that one ticket's file, and reply
  "overview": "…",
  "steps": [{"text": "…", "shot": "s2", "caption": "…"},
            {"text": "…", "shot": null},
+           {"text": "…", "shot": null, "lacks": "the request shown has no attachment"},
+           {"text": "…", "shot": "manual", "button": "Approve"},
            {"text": "…", "shot": "missing"}],
  "considerations": ["**Lead-in.** One or two sentences."],
  "conclusion": "…",
@@ -62,17 +100,25 @@ you, which costs a second pass, so get them right the first time.
    text the reader must find on screen: a menu item, tab, button, field or
    column name. Do not bold anything else.
 5. **Shots.** `"shot"` is a shot id from the ticket's list, `null` (no picture
-   needed), or `"missing"` (a picture would help but none is available).
-   - Only use ids listed for THAT ticket.
-   - A step that uses a shot MUST print that shot's label in bold, exactly as
-     listed. If the label carries a number that changes per tenant ("2
+   needed, or none shows it: then add `"lacks"`), `"manual"` (see below), or
+   `"missing"` (a picture would help but the ticket has none at all).
+   - Only use ids listed for THAT ticket, and only pictures you opened.
+   - A step that uses a shot MUST print that shot's ringed text in bold, exactly
+     as listed. If it carries a number that changes per tenant ("2
      selected"), write the general form in bold ("**N selected**").
-   - A shot listed as "the whole screen, nothing ringed" shows the page
+   - A shot listed as "nothing ringed, the whole screen" shows the page
      without a ring. Use it only on a step that opens or describes that screen;
      that step needs no particular bold label for it.
    - A shot listed with "(the ticket calls it …)" rings the text as the screen
-     shows it. Print the label as listed (the on-screen text) in bold, not the
-     ticket's wording.
+     shows it. Print the ringed text as listed (the on-screen text) in bold, not
+     the ticket's wording.
+   - A shot marked "a button the capture never presses" shows that button
+     ringed (Approve, Delete, Send …). Use it for the step that tells the reader
+     to press it. The window that opens afterwards was NOT captured: for a step
+     that describes that window, use `"shot": "manual"` and
+     `"button": "<the button's text, as listed>"`. Describe that window only
+     from the ticket text. Never use `"manual"` for a button that is not in the
+     list.
    - A step with a shot MUST have a `caption`: one plain sentence saying what
      the picture shows.
    - When a ticket has no shots, use `"missing"` on the one or two steps where
@@ -95,7 +141,8 @@ you, which costs a second pass, so get them right the first time.
   (powerful, seamless, excited), no apologies, and no "we fixed a bug".
 - Never name a client institution, a ticket id, or a developer in the prose.
 - Never invent a capability, a screen, a permission or a default. Use only what
-  the ticket text, acceptance criteria, UI strings and shot labels support.
+  the ticket text, acceptance criteria, UI strings and the pictures you looked
+  at support.
   Where the source is silent, leave it out; add a `notes` entry for the
   reviewer instead ("Could not confirm who can see the toggle").
 - Use the persona's own words for places: administrators work in the

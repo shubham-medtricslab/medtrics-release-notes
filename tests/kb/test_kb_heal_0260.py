@@ -176,7 +176,9 @@ class Replay(Tmp):
                          [("r1b01", "visits", ["v02-s0-r1a"]), ("r1b02", "replay", []),
                           ("r1b03", "click", ["v02-s2-r1a"]), ("r1b04", "visits", ["v03-r1a"])])
         rv = {v["visit_id"]: v for v in plan["visits"]}
-        self.assertEqual(rv["v03-r1a"]["labels"], {"M1-1413": ["Automatic Alerts"]})
+        # the frame that scrolls to the first label also rings its neighbours (0.27.0)
+        self.assertEqual(rv["v03-r1a"]["labels"],
+                         {"M1-1413": ["Automatic Alerts", "Manual Alerts", "No submission alert"]})
         self.assertEqual((rv["v03-r1a"]["kind"], rv["v03-r1a"]["of"], rv["v03-r1a"]["retry"]), ("retry", "v03", 1))
         replay = plan["batches"][1]
         self.assertEqual([a["name"] for a in replay["pick"]], ["javascript_tool"])          # no recording
@@ -315,12 +317,14 @@ class EndToEnd(Tmp):
         self.assertEqual(res["captured"], 1)
         # finish: the screen with nothing to ring gets an unringed shot; two things were learned
         rc, res, out = self.heal("finish", *self.args("--no-ocr"))
-        self.assertEqual((rc, res["healed"], res["unringed"]), (0, 2, 1))
+        # 0.27.0: a start page always has its own screenshot (the heading ringed), so the
+        # unringed fallback is not needed there; the ticket still says its item was not found
+        self.assertEqual((rc, res["healed"], res["unringed"]), (0, 2, 0))
         shots = json.loads((self.shots / "shots.json").read_text())
-        un = next(s for s in shots["shots"] if s.get("fallback") == "unringed")
-        self.assertEqual((un["ticket"], un["anchor"], un["label"], un["verified"]),
-                         ("M1-3", "screen", "Case Logs", True))
-        self.assertEqual(shots["missing"], {})
+        pg = next(s for s in shots["shots"] if s.get("role") == "page" and s["ticket"] == "M1-3")
+        self.assertEqual((pg["fallback"], pg["anchor"], pg["label"], pg["verified"], pg["kind"]),
+                         ("heading", "dom_box", "Case Logs", True, "heading"))
+        self.assertEqual(shots["missing"], {"M1-3": {"reason": "label_not_found", "detail": ""}})
         ov = O.load()["entries"]
         self.assertEqual({(e["key"], e.get("label"), e["value"], e["source"], e["run"]) for e in ov},
                          {("alias", "Reassign Case Log Reviewer", "Reassign Log Reviewer", "learned", "kb-t"),
@@ -332,7 +336,7 @@ class EndToEnd(Tmp):
         self.assertIn("\"Reassign Case Log Reviewer\" was not on the page under that exact text; retry 1 "
                       "used the closest text on the page (\"Reassign Log Reviewer\"); captured.", md)
         self.assertIn("\"Nowhere At All\" was not found on the page", md)
-        self.assertIn("an unringed screenshot was kept for you to judge", md)
+        self.assertIn("the page heading was ringed instead", md)
         self.assertIn("## Learned", md)
         # nothing left: a third plan has nothing to do
         rc, _, _ = self.heal("plan-retry", "--pass", "2", *self.args())
@@ -341,7 +345,7 @@ class EndToEnd(Tmp):
     def test_finish_without_retries_and_no_learn(self):
         rc, res, _ = self.heal("finish", *self.args("--no-ocr", "--no-learn"))
         self.assertEqual((rc, res["healed"], res["learned"]), (0, 0, []))
-        self.assertEqual(res["unringed"], 2)              # the near-match and the not-found screen; not the loading one
+        self.assertEqual(res["unringed"], 0)              # start pages have their own page screenshot (0.27.0)
         self.assertFalse(O.path().exists())
 
     def test_one_screen_error_is_not_the_end(self):
@@ -383,14 +387,17 @@ class ScreenAnchor(Tmp):
         (specs / "M1-3.json").write_text(json.dumps(spec))
         (specs / "assemble.json").write_text(json.dumps([{"ticket": "M1-3", "status": "ok"}]))
         items = P.candidates(specs)
-        self.assertEqual([i["flag"] for i in items], ["no ring", "near match: Reassign Log Reviewer"])
+        # 0.27.0: only what the owner must look at is a flag; a near match is a note (_debug)
+        self.assertEqual([i["flag"] for i in items], ["no ring", ""])
+        self.assertEqual(items[1]["notes"], ["near match: Reassign Log Reviewer"])
+        self.assertEqual(items[0]["text"], "Open the case logs page.")
         self.assertTrue(P.render_sheets(items, specs, self.d / "sheet.png"))
 
     def test_writer_bundle_lines(self):
         import inspect
         import kb_spec as S
         src = inspect.getsource(S)
-        self.assertIn("the whole screen, nothing ringed", src)
+        self.assertIn("nothing ringed, the whole screen", src)
         self.assertIn("the ticket calls it", src)
         self.assertIn(F.SCREEN_ANCHOR, F.DRAFT_ONLY_ANCHORS)
 

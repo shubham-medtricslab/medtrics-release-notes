@@ -27,6 +27,7 @@ can't place) and `kb-writer` (Sonnet, one call per writer group, all in parallel
 /kb-articles demo-data                       # list the demo records runs saved on the demo site (you delete them)
 /kb-articles demo-data done <ids>            # mark those records deleted after you removed them
 /kb-articles check-routes                    # walk every demo route in Chrome and say which ones the capture can use (no articles)
+/kb-articles shot-added M1-1245 --by "Lay"   # you added the missing screenshot by hand: mark the article drafted
 ```
 
 Flags (combine with any mode):
@@ -35,7 +36,7 @@ Flags (combine with any mode):
 |---|---|
 | `dry-run` | Stop after the plan preview (Step 4). Spawns nothing. |
 | `--force` | Re-draft tickets the ledger already covers (updates their notes) |
-| `--retry-partial` | Re-draft `partial` tickets (drafts that had missing screenshots) |
+| `--retry-partial` | Re-draft `partial` tickets (drafts that had missing screenshots). A `needs-manual-screenshot` ticket is not re-drafted: its only missing pictures are ones the capture never takes |
 | `--no-capture` | Skip Chrome; every article is text only (no screenshots) |
 | `--yes` | Don't wait for confirmation at the plan preview (named ids never ask; this matters for `pending`, `since` and the release hand-off) |
 | `--allow-no-code` | Also draft features that have no merge request (skipped by default as "code missing") |
@@ -100,9 +101,28 @@ No clicks, no recordings.
 5. `$KB_PY $K/kb_heal.py check-report --check $CHK/routes-check.json --raw-dir $CHK/raw`
    prints one row per route: `ok`, page not found, still loading after the wait,
    first click not on the page, a request the write guard blocked, or tenant
-   data on the page. Show the table, problems first. A route that is not `ok`
+   data on the page. Below the table it lists the start pages that show
+   patient-type fields (and which would be held) and the start pages that have
+   no heading (their page screenshot has no ring). Show the table, problems first. A route that is not `ok`
    is fixed with a line in the overrides file (see Step 5 item 8) or in
    `kb_routes.json`; nothing is changed for you here.
+
+## Manual screenshot added: `shot-added <ticket> --by <name>`
+
+An article ends as `needs-manual-screenshot` when every picture the capture can
+take is there and the rest are windows behind buttons it never presses (Approve,
+Delete, Send …). The report lists them under "Screenshots to add by hand". Once
+the owner has added the picture to the article, this marks the ticket's ledger
+note `drafted`. No browser, no agents, no files.
+
+1. Step 00 (version check), then the Mem probe and the ledger collection, as in
+   Step 0 (no setup step, no Chrome): `$RUN/ledger_notes.json`.
+2. `$KB_PY $K/kb_ledger.py shot-added --ticket <ids> --by "<name>" --ledger-notes $RUN/ledger_notes.json --out $RUN/shot_added.json`
+   (several ids comma-separated; a ticket that is not `needs-manual-screenshot`
+   is refused and named).
+3. Perform the writes per the `kb-ledger` skill: one `update_note` per ticket,
+   by its saved id. If Mem refuses it, it waits in the outbox like any other
+   ledger write. Say which tickets were marked.
 
 ## Queue only: `--kb-queue <ids>`
 
@@ -129,7 +149,7 @@ needs only Optimus (no GitLab) and Mem:
 3b page check   route-check-js → route-fix (404 → working twin)
 4  preview       plan + estimate + form fills → confirm (form fills always asked)
 5  capture       plan-calls → canary (you) → kb-capturer (Haiku) → kb_data plan from the real form → you approve → kb-data-maker (Sonnet; dry run first, then one allowed save) → sign-in pauses (learner, external, back to admin) → ingest — exit 3 = some screens left, carry on
-6  write         kb_spec bundle → [kb-writer, Sonnet, all groups in ONE message] → prose/<ticket>.json
+6  write         kb_spec bundle (draws candidates/<shot>.jpg) → [kb-writer, Sonnet, looks at the pictures, all files in ONE message] → prose/<ticket>.json
 7  assemble      kb_spec assemble (annotate, evidence, gates) → prose retries, ≤2, single article
 8  package       contact sheet → your OK → kb_usage report (est. $) → kb_package (docx + md + ONE soffice batch → PDF + verify, summary, zip)
 9  record        kb_ledger writes → Mem create/update · kb_ledger drain → queue notes marked drained
@@ -609,9 +629,10 @@ menu item); a dialog with nothing else to ring gets its title ringed.
    $KB_PY $K/kb_heal.py finish --calls $RUN/shots/calls.json --raw-dir $RUN/shots/raw --out-dir $RUN/shots
    ```
 
-   `finish` adds an **unringed screenshot** for a screen that loaded but whose
-   item could not be ringed (the writer may use it; the contact sheet marks it
-   "no ring"), writes what the retries proved into the overrides file, and
+   `finish` adds an **unringed screenshot** for a screen behind a click that
+   loaded but whose item could not be ringed (the writer may use it; the contact
+   sheet marks it "no ring"; a start page already has its own screenshot with
+   the heading ringed), writes what the retries proved into the overrides file, and
    prints `shots/diagnosis.md`: one plain line per screenshot that needed
    attention, with the real cause. **Relay those lines in Step 10; never
    describe a missed screenshot in your own words.**
@@ -627,6 +648,29 @@ menu item); a dialog with nothing else to ring gets its title ringed.
    `read_posts` yourself: they change what the capture may press or send, so
    only the owner adds them.
 
+9. **Patient details — ask once per screen.** Always, after `finish`:
+
+   ```bash
+   $KB_PY $K/kb_capture.py held --out-dir $RUN/shots
+   ```
+
+   Exit 0: nothing to ask. Exit 5: the result's `ask` list has one entry per
+   screen that shows patient details (two or more of Age, Ethnicity, Gender,
+   Date of Birth, MRN … with a value) and that the owner has never been asked
+   about. For each one, show its `frame` picture and ask its `question` as
+   written ("Screen … shows fictional patient details (…). Show it in
+   articles? yes / no"). Record every answer:
+
+   ```bash
+   $KB_PY $K/kb_overrides.py answer --persona <persona> --surface "<surface>" --screen "<screen>" --show yes|no --by "<owner>"
+   ```
+
+   The answer is kept in the overrides file and later runs follow it without
+   asking. Never answer for the owner. A screen left unanswered is treated as
+   "no": its screenshots are not given to the writer and are not in the
+   articles. Nothing is masked or cropped. Trainee and faculty names and photos
+   are not patient details.
+
 ### Step 6 — Write
 
 ```bash
@@ -634,13 +678,23 @@ $KB_PY $K/kb_spec.py bundle --groups $RUN/groups.json --inputs $RUN/inputs.json 
     --shots $RUN/shots/shots.json --priors $RUN/priors.json --out-dir $RUN
 ```
 
-Spawn one Task per writer group, **all in a single message** so they run in
+`bundle` draws every usable screenshot with its ring into
+`$RUN/candidates/<shot_id>.jpg`: **the writer looks at the pictures** and may
+only describe what it sees in them. It also gives the writer the presses that
+lead to each later screen, as steps the reader must do. A group with more than
+20 pictures is split into `writer_<group_id>-1.md`, `-2.md` …; the result's
+`files` list (also `$RUN/writer_files.json`) names every file.
+
+Spawn one Task per file in that list, **all in a single message** so they run in
 parallel: `subagent_type: "medtrics-release-notes:kb-writer"`, `model: "sonnet"`
 (a second pin on top of the agent's own; `sonnet` resolves to the current Sonnet,
 5.5 at the time of writing — first drafts stay on it because they carry the
 client voice), prompt:
 
-`Group file: $RUN/writer_<group_id>.md. Output folder: $RUN/prose/. Write one JSON file per ticket as instructed.`
+`Group file: <file>. Output folder: $RUN/prose/. Write one JSON file per ticket as instructed.`
+
+(`<file>` is the absolute path from the `files` list; use the file's name
+without `writer_` and `.md` as the usage `--scope`.)
 
 After each returns, log its usage:
 
@@ -662,7 +716,13 @@ $KB_PY $K/kb_spec.py assemble --groups $RUN/groups.json --prose-dir $RUN/prose \
 ```
 
 Evidence problems are fixed by the script (the image becomes a missing-screenshot
-marker). If `$RUN/specs/failures.json` is non-empty, those articles broke a prose
+marker). `assemble` also checks the path: a step that uses a picture from a
+later screen needs every press that leads there printed in bold in that step or
+an earlier one; a miss goes back to the writer like any other gate. A step
+whose picture is the window behind a never-pressed button (`"shot": "manual"`)
+is accepted only when the capture ringed that button; an article whose only
+missing pictures are those is `needs-manual-screenshot`, not `partial`.
+If `$RUN/specs/failures.json` is non-empty, those articles broke a prose
 gate:
 
 ```bash
@@ -691,15 +751,20 @@ $KB_PY $K/kb_package.py contact-sheet --run-dir $RUN --specs-dir $RUN/specs --ou
 ```
 
 Show `contact_sheet.png` (and any `contact_sheet-2.png` …) and ask: "These are
-the screenshots for this run. Reply with the numbers that are fine to send to
-clients (`all`, or `none`); anything you leave out stays as text only." Screens marked
-BLOCK never ship and can't be picked. Three marks ask for a closer look, so say
-what they mean when the sheet has them: **no ring** (the screen loaded but its
-item could not be ringed, so the picture shows the whole screen),
-**near match: <text>** (the ring is on the closest text the page had, not the
-ticket's exact wording) and **not OCR-checked** (the ring was placed from the
-page's own layout because the text could not be read back from the picture;
-check that it sits on the right item). Then:
+the screenshots for this run, each with the sentence of its step. Reply with the
+numbers that are fine to send to clients (`all`, or `none`); anything you leave
+out stays as text only." Each thumbnail has the step's sentence under it, so the
+owner checks the picture against the words. Screens marked BLOCK never ship and
+can't be picked. A thumbnail drawn larger with a red line under it asks for a
+closer look; say what its mark means: **NO RING** (the picture shows the whole
+screen, nothing is ringed), **RING NOT TEXT-CHECKED** (the ring was placed from
+the page's own layout because the text could not be read back from the picture;
+check that it sits on the right item) or **REVIEW: <words>** (those words are in
+the picture and look like they could be a real client's). Every other mark
+(near match, which screen a picture is from) is in `_debug/contact_sheet.json`,
+not on the sheet. If `confirm` answers "stale sheet", a picture or a step's
+sentence changed after the sheet was made: make the sheet again and show it
+again. Then:
 
 ```bash
 $KB_PY $K/kb_package.py confirm --run-dir $RUN --ok <numbers|all> --by "<owner>"
@@ -735,8 +800,9 @@ Perform the writes per the `kb-ledger` skill (create / update by version; one
 retry; manual-paste fallback). Failed tickets get a `failed` note so the next run
 retries them.
 
-Then mark the queue entries of every ticket this run drafted (`drafted` or
-`partial` in `run.json`) as drained — failed tickets stay queued:
+Then mark the queue entries of every ticket this run drafted (`drafted`,
+`needs-manual-screenshot` or `partial` in `run.json`) as drained — failed tickets
+stay queued:
 
 ```bash
 $KB_PY $K/kb_ledger.py drain --tickets <drafted ids> --queue-notes $RUN/queue_notes.json \
@@ -752,6 +818,10 @@ Perform those `update_note` writes the same way. A ticket that was never queued
 was given: done (with its files and whether screenshots are missing) or not
 done and why (code missing, not a feature, not found in Optimus, already has an
 article, or the error). Then the output folder and zip path, the counts line, the
+RUN-SUMMARY sections "Screenshots to add by hand" (each with the button it
+is behind, and the reminder to run `/kb-articles shot-added <ticket> --by
+<name>` once the picture is added), "Not shown on the demo site" and
+"Screenshots held back (patient details)" when they exist, the
 uncapturable and left-by-capture lists (with reasons), the lines of
 `$RUN/shots/diagnosis.md` as they are (cause per screenshot, what the retries
 did, and anything under "Learned" or "Dropped"), the
@@ -782,6 +852,7 @@ can delete it yourself. A later run's sweep moves any leftovers into that run.
 | Setup could not install tesseract / LibreOffice (no root, no Homebrew) | Recorded once as unavailable; runs continue without OCR / PDF; `/release-note-setup --force` retries |
 | `.kb-env/` deleted or the sandbox reset | The setup check stops the run: run `/release-note-setup` again |
 | Claude in Chrome missing or not connected | Step 0 asks you to install and connect it and sign in, then re-run; or continue with `--no-capture` |
+| Chrome window too large (`click_refused`, `window_too_large`) | The click tool sees a scaled-down picture of a large window, so a click would land in the wrong place. The capture refuses to click: start pages are still captured, every screen behind a click is left. Make the Chrome window smaller (about 1500 x 750) and re-run with `--retry-partial` |
 | Chrome not signed in (`KB_LOGIN`) | Capture stops, shots already taken are kept; sign in again in Chrome; `--retry-partial` re-runs the rest |
 | Wrong portal (`KB_PERSONA`) | Capture stops with `wrong_persona`; the rest is left |
 | Bridge drops mid-run | `bridge_down`; the rest is left, the Chrome tab is not restored; re-run later |

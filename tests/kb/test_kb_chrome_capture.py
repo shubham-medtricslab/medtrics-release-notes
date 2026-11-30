@@ -230,7 +230,8 @@ class StepLabelsReachTheProbe(Base):
             {"persona": "admin", "surface": "Sessions", "url": "/vadministration/curriculum/sessions/",
              "clicks": [{"text": "Add schedule"}], "tickets": ["M1-465"]}]}
         calls, _ = self.plan_calls(plan)
-        self.assertEqual(calls["visits"][0]["args"]["labels"], ["Sessions", "Add schedule"])
+        self.assertEqual(calls["visits"][0]["args"]["labels"], ["Add schedule"])   # no URL-derived "Sessions"
+        self.assertTrue(calls["visits"][0]["top"])                         # the start page stays at the top
         self.assertEqual(calls["visits"][1]["args"]["labels"], [])        # no inputs for this ticket
 
 
@@ -560,7 +561,9 @@ class Ingest(Base):
     def ingest(self):
         rc, res, out = run_cli("ingest", "--calls", self.shots / "calls.json", "--raw-dir", self.raw,
                                "--out-dir", self.shots, "--no-ocr")
-        return rc, res, json.loads((self.shots / "shots.json").read_text())["shots"]
+        # the start page's own screenshot (role "page", 0.27.0) has its own tests
+        return rc, res, [s for s in json.loads((self.shots / "shots.json").read_text())["shots"]
+                         if s.get("role") != "page"]
 
     def test_exact_scale_one_dom_anchor(self):
         INPUTS_L = {"M1-1": ["Groups", NASTY], "M1-3": ["Save"], "M1-6": ["Notes"]}

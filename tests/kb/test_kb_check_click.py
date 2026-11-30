@@ -215,7 +215,7 @@ class PlanWithChecks(unittest.TestCase):
     def test_click_spec_labels_and_args(self):
         self.assertEqual(C._click_spec({"check": "Sessions"}), {"check": "Sessions"})
         clicks = [{"text": "Migrate Curriculum"}, {"check": "Courses"}]
-        self.assertEqual(C.step_labels(clicks, 0, "Curriculum", ["x"]), ["Curriculum", "Migrate Curriculum"])
+        self.assertEqual(C.step_labels(clicks, 0, "Curriculum", ["x"]), ["Migrate Curriculum"])
         self.assertEqual(C.step_labels(clicks, 1, "Curriculum", ["x"]), ["Courses"])
         self.assertEqual(C.step_labels(clicks, 2, "Curriculum", ["x"]), ["x"])
 

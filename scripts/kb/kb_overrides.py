@@ -10,7 +10,9 @@ folder is KB_HOME or the working directory, as in kb_paths). Shape:
       {"persona": "admin", "surface": "Cases > Case logs", "key": "alias",
        "label": "Reassign Reviewer", "value": "Reassign Case Log Reviewer", "source": "manual"}]}
 
-Keys (KEYS): wait_s, quiet_cap_s, alias (needs "label"), loader_sel, clicks, read_posts.
+Keys (KEYS): wait_s, quiet_cap_s, alias (needs "label"), loader_sel, clicks, read_posts,
+show_patient (0.27.0: the owner's answer whether a screen that shows patient details may
+appear in articles; needs "screen", "source": "owner" and "by"; written by `answer`).
 `clicks` and `read_posts` change what the capture may press or send: they count only
 with "source": "manual" (HAND_ONLY) and the run never writes them. `read_posts` still
 passes kb_capture.read_post_ok where it is used.
@@ -22,6 +24,8 @@ routes file does not have is ignored (`check` lists it).
   kb_overrides.py path  [--home F]          print the file's path
   kb_overrides.py check [--home F]          validate; list what applies and what does not
   kb_overrides.py show  [--home F]          print the entries, one line each
+  kb_overrides.py answer --persona P --surface S --screen "<name>" --show yes|no --by NAME
+                                            record the owner's patient-details answer
 """
 
 import argparse
@@ -36,7 +40,8 @@ DEFAULT_ROUTES = HERE / "kb_routes.json"
 CONFIG_DIR = ".medtrics-release-notes"
 NAME = "kb_overrides.json"
 VERSION = 1
-KEYS = ("wait_s", "quiet_cap_s", "alias", "loader_sel", "clicks", "read_posts")
+KEYS = ("wait_s", "quiet_cap_s", "alias", "loader_sel", "clicks", "read_posts", "show_patient")
+OWNER_ONLY = ("show_patient",)                # the owner's answer; never learned by a run
 HAND_ONLY = ("clicks", "read_posts")          # never learned, never applied unless manual
 LEARNABLE = ("wait_s", "quiet_cap_s", "alias")
 MAX_WAIT_S = 10                               # kb_capture.MAX_WAIT_S
@@ -99,6 +104,11 @@ def problem(e):
     elif key == "read_posts":
         if not (isinstance(v, list) and all(isinstance(x, str) for x in v)):
             return "read_posts must be a list of paths"
+    elif key == "show_patient":
+        if not isinstance(v, bool) or not (isinstance(e.get("screen"), str) and e["screen"].strip()):
+            return "show_patient needs a \"screen\" and a true / false \"value\""
+        if e.get("source") != "owner" or not str(e.get("by") or "").strip():
+            return "show_patient counts only with \"source\": \"owner\" and \"by\""
     return ""
 
 
@@ -135,6 +145,8 @@ def merge(routes, data):
                 s["loader_sel"].append(v)
         elif key == "read_posts":
             s["read_posts"] = sorted(set(list(s.get("read_posts") or []) + v))
+        elif key == "show_patient":
+            s.setdefault("show_patient", {})[f"{e['persona']}|{e['screen'].strip()}"] = v   # per persona
         applied.append(e)
     return routes, applied, skipped
 
@@ -145,6 +157,32 @@ def load_routes(routes_path=None, home=None):
     if os.environ.get("KB_NO_OVERRIDES"):
         return routes
     return merge(routes, load(home))[0]
+
+
+def patient_decision(routes, persona, surface, screen):
+    """The owner's remembered answer for a screen that shows patient details: True (show
+    it in articles), False (leave it out) or None (never asked)."""
+    row = _surface(routes, {"persona": persona, "surface": surface}) or {}
+    v = (row.get("show_patient") or {}).get(f"{persona}|{str(screen or '').strip()}")
+    return v if isinstance(v, bool) else None
+
+
+def shot_hidden(shot, routes):
+    """True when a screenshot shows patient details and the owner has not said that its
+    screen may be shown (answered no, or never asked: closed by default)."""
+    return bool(shot.get("patient")) and patient_decision(
+        routes, shot.get("persona"), shot.get("surface"), shot.get("screen") or "start page") is not True
+
+
+def set_patient_answer(data, persona, surface, screen, show, by, date):
+    """Record (or replace) the owner's answer for one screen. -> the entry."""
+    e = {"persona": persona, "surface": surface, "key": "show_patient", "screen": str(screen).strip(),
+         "value": bool(show), "source": "owner", "by": str(by).strip(), "date": date}
+    data["entries"] = [x for x in data["entries"]
+                       if not (x.get("key") == "show_patient" and x.get("persona") == persona
+                               and x.get("surface") == surface and x.get("screen") == e["screen"])]
+    data["entries"].append(e)
+    return e
 
 
 def same(a, b):
@@ -188,18 +226,42 @@ def note_result(data, entry, ok):
 
 def line(e):
     lab = f" \"{e['label']}\" ->" if e.get("label") else ""
+    if e.get("key") == "show_patient":
+        lab = f" [{e.get('screen')}]"
     src = e.get("source") or "?"
     if src == "learned":
         src += f" {e.get('run') or ''} {e.get('date') or ''}".rstrip()
+    if src == "owner":
+        src += f" {e.get('by') or ''} {e.get('date') or ''}".rstrip()
     return f"{e.get('persona')} / {e.get('surface')}: {e.get('key')}{lab} {json.dumps(e.get('value'), ensure_ascii=False)} ({src})"
 
 
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("cmd", choices=("path", "check", "show"))
+    ap.add_argument("cmd", choices=("path", "check", "show", "answer"))
     ap.add_argument("--home")
     ap.add_argument("--routes", default=str(DEFAULT_ROUTES))
+    ap.add_argument("--persona"); ap.add_argument("--surface"); ap.add_argument("--screen")
+    ap.add_argument("--show", choices=("yes", "no")); ap.add_argument("--by")
     a = ap.parse_args(argv)
+    if a.cmd == "answer":
+        import datetime
+        miss = [k for k in ("persona", "surface", "screen", "show", "by") if not str(getattr(a, k) or "").strip()]
+        if miss:
+            print(json.dumps({"ok": False, "action": "answer", "error": "missing --" + ", --".join(miss)}))
+            return 1
+        data = load(a.home)
+        e = set_patient_answer(data, a.persona, a.surface, a.screen, a.show == "yes", a.by,
+                               datetime.date.today().isoformat())
+        why = problem(e) or ("" if _surface(json.loads(Path(a.routes).read_text()), e)
+                             else "no such surface in kb_routes.json")
+        if why:
+            print(json.dumps({"ok": False, "action": "answer", "error": why}))
+            return 1
+        save(data, a.home)
+        print("saved: " + line(e))
+        print(json.dumps({"ok": True, "action": "answer", "path": str(path(a.home))}))
+        return 0
     if a.cmd == "path":
         print(path(a.home))
         return 0

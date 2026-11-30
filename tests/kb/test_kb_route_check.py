@@ -209,7 +209,8 @@ class IngestNf(Base):
                               "--out-dir", self.shots, "--no-ocr", "--downloads-dir", dl)
         m = json.loads((self.shots / "shots.json").read_text())
         self.assertEqual(m["missing"]["M1-465"], {"reason": "page_not_found", "detail": "/users/"})
-        self.assertEqual([s["ticket"] for s in m["shots"]], ["M1-1"])   # none for the 404 page
+        self.assertEqual([s["ticket"] for s in m["shots"] if s.get("role") != "page"], ["M1-1"])   # none for the 404 page
+        self.assertEqual({s["ticket"] for s in m["shots"]}, {"M1-1"})
         self.assertEqual([s["visit_id"] for s in m["screens"]], ["v01-s0", "v02"])
         self.assertNotIn("M1-1", m["missing"])
 
