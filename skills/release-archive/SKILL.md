@@ -12,7 +12,7 @@ Every `/release-slack` and `/oracle-release` post is archived in **one place: Me
 
 Because Mem is the only archive, **Mem is required**: both commands probe for the Mem MCP in Step 1, alongside the `.env` key check, and stop before any gathering when it is not connected. The archive step itself still runs strictly **after** the post and can never un-post or re-post anything.
 
-**When Mem rate-limits the write** (0.25.0), the note goes to the **outbox**, `.medtrics-release-notes/outbox/` in the run folder (ignored by git). The next `/release-slack`, `/oracle-release` or `/pod-notify` uploads it at Step 1 and deletes the file once Mem accepts it (`mem-calls` skill). The outbox is a queue, not an archive: nothing stays on disk once Mem has the note. Any other failure prints the rendered note in chat for a manual paste. Notes that were saved by hand before the outbox existed go in with `/release-note-setup backfill <files>`.
+**When Mem rate-limits the write** (0.25.0), the note goes to the **outbox**, `.medtrics-release-notes/outbox/` in the run folder (ignored by git). The next `/release-slack`, `/oracle-release` or `/pod-notify` uploads it at Step 1 and deletes the file once Mem accepts it (`mem-calls` skill). The outbox is a queue, not an archive: nothing stays on disk once Mem has the note. Since 0.27.2 the same folder also holds KB ledger and queue notes Mem refused; those are handled by the `kb-ledger` skill and `mem-calls` rule 2b, never by the plain upload here. Any other failure prints the rendered note in chat for a manual paste. Notes that were saved by hand before the outbox existed go in with `/release-note-setup backfill <files>`.
 
 ## Is Mem connected? (Step 1 preflight — hard stop)
 

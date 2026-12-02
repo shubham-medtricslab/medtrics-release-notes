@@ -97,7 +97,7 @@ Runs right after 3b, before the analyzers — not after the preview. Skip if Mem
 
 2. Perform each write with the Mem MCP:
    - create → `create_note({content, collection_ids: [<directory uuid>]})`
-   - update → `update_note({note_id, content, version})` — pass the `version` from the write verbatim. A version-conflict error means someone edited the note during the run; skip that write and mention it.
+   - update → `update_note({note_id, content, version})` — pass the `version` from the write verbatim; when the write has none (a dump from `list_notes` never has one), read it with `get_note` first (`mem-calls` rule 1c). A version-conflict error means someone edited the note during the run; skip that write and mention it.
 
 3. Report one line in the run log and again in the preview: `Developer directory: {N} from Mem, {M} newly stored, {K} unresolved.`
 

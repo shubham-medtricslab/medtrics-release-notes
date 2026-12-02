@@ -138,7 +138,7 @@ python3 ${CLAUDE_PLUGIN_ROOT}/scripts/release/mem_ids.py need release_archive de
 
 Add `pod_map pod_log` only when the pod step will run (`status` or `tickets` mode without `--no-pod`). Add `kb_ledger kb_queue` with `--kb`. Keys under `absent` were looked for in the last 7 days and not found: treat them as missing, with no new walk.
 
-If `missing` is empty, these ids serve the whole run and no step looks a collection up. Otherwise walk `list_collections` **once** and run `mem_ids.py resolve`, then create what is missing except `pod_map` / `pod_log`, exactly as the `mem-calls` skill says. Then upload the outbox (`mem-calls` rule 2: `outbox list --ready-keys <the keys with ids>`; entries under `waiting` stay queued). A refused call here makes Mem *limited* for the run (`mem-calls` rule 4); carry on to gathering either way. In `dry-run`, read only: create nothing and skip the outbox upload.
+If `missing` is empty, these ids serve the whole run and no step looks a collection up. Otherwise walk `list_collections` **once** and run `mem_ids.py resolve`, then create what is missing except `pod_map` / `pod_log`, exactly as the `mem-calls` skill says. Then upload the outbox (`mem-calls` rule 2: `outbox list --ready-keys <the keys with ids>`; entries under `waiting` stay queued). If the list shows KB notes (`kb` is not empty), upload those by `mem-calls` rule 2b after the others: one title-only `list_notes` per KB collection, `kb_ledger.py outbox-plan --kb-cap 5`, then each step. At most five KB notes per release run; the rest wait for the next run or for `/kb-articles`. A refused call here makes Mem *limited* for the run (`mem-calls` rule 4); carry on to gathering either way. In `dry-run`, read only: create nothing and skip the outbox upload.
 
 ### Step 2 — Gather data
 
@@ -542,7 +542,7 @@ Follow the `kb-ledger` skill for every Mem call.
 
    The first line of stdout is the comma-joined ticket ids to draft now (it may be empty). The `---KB_LEDGER_RESULT---` block carries `queued`, `already_queued`, `tickets` and `skipped`. In `mr <iid>` mode, `MR-NNNN` identifiers are never queued — they appear under `skipped`; say `KB: MR-NNNN identifiers are never queued for KB articles.` If the script exits 1, surface its stderr in one line and finish.
 
-   Perform each write in `/tmp/kb/release_queue_writes.json` in order: `create_note({content, collection_ids: [<queue uuid>]})`. A failed queue write is retried once; if it fails again, report it in one line (`KB: queue write failed for <ticket> (<reason>).`) and carry on with the rest. A queue failure never affects the post.
+   Perform each write in `/tmp/kb/release_queue_writes.json` in order: `create_note({content, collection_ids: [<queue uuid>]})`. A queue write Mem does not take follows the `kb-ledger` skill (Writing): a rate limit gets one 30s / 90s wait cycle, any other error one retry. Then run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/kb/kb_ledger.py outbox-settle --writes-file /tmp/kb/release_queue_writes.json --failed <indexes> --reason "<why>"`: a failed write waits in the outbox, still counts as queued, and is uploaded by the next run. A queue failure never affects the post.
 
 3. **Nothing to draft.** If the first stdout line is empty — no feature tickets in this release, or every one already has an article — print `KB: no feature tickets to draft from this release (<queued> queued, <already_queued> already queued, <skipped count> skipped).` and finish.
 
@@ -583,7 +583,7 @@ Follow the `kb-ledger` skill for every Mem call.
 | Replies still outstanding after a partial failure | No archive yet; the resume run that posts the last reply archives the whole release |
 | User declines at preview | No Slack call; summaries + drafts remain on disk |
 | Pods (Step 9b2): no pod map, a Mem read fails, a channel check fails, or a pod post fails | One line per problem; a failed pod stops only that pod; never a release failure — the post and archive stand (`pod-notify` skill) |
-| KB (Step 9c, `--kb`): a queue `create_note` fails after one immediate retry | One line naming the ticket and reason; carry on with the other writes. Never a release failure — the post and archive stand |
+| KB (Step 9c, `--kb`): a queue `create_note` fails | Saved to the outbox (`kb_ledger.py outbox-settle`); it still counts as queued and the next run uploads it. Never a release failure — the post and archive stand |
 | KB (Step 9c, `--kb`): `kb_ledger.py enqueue` exits 1 | Surface its stderr in one line; nothing queued, no hand-off. The post and archive stand |
 | KB (Step 9c, `--kb`): user answers `n` at the `/kb-articles` plan preview | Say the tickets stay queued and `/kb-articles pending` will draft them later; finish |
 | KB (Step 9c, `--kb`): the `/kb-articles` hand-off fails mid-run | Report where it stopped in one line; the tickets stay queued for `/kb-articles pending`. No re-post, no re-archive |

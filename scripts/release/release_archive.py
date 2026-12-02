@@ -122,12 +122,20 @@ mistaken for items. Stored: ticket ids, client-facing titles, categories,
 client codes, code URLs, Slack coordinates, and the posted message text
 (which itself carries developer mentions and internal summaries — it is the
 same content that is already in the internal Slack channel).
+
+Outbox (0.25.0, extended 0.27.2): `outbox add | list | done | fail | clear`. A
+release-archive or pod-log note Mem refused is a plain file keyed by content
+(`outbox add`). A KB ledger / queue write is queued by kb_ledger.py
+(`outbox-settle`, via outbox_put): one file per ticket or run id, with its
+kind, note id and a fixed `create_id`; `list` returns those under `kb`, never
+under `entries`, because they must be reconciled against Mem before any write.
 """
 
 import argparse
 import datetime as _dt
 import hashlib
 import json
+import uuid
 import os
 import re
 import sys
@@ -157,7 +165,12 @@ NO_LINKS = {"oracle": "no PR", "medtrics": "no MR"}
 SEP = " · "
 TBC = "TBC"
 OUTBOX_DIR = "outbox"
-OUTBOX_KEYS = ("release_archive", "pod_log")
+OUTBOX_KEYS = ("release_archive", "pod_log", "kb_ledger", "kb_queue")
+OUTBOX_KB_KEYS = ("kb_ledger", "kb_queue")     # keyed by ticket / run id, may be updates
+OUTBOX_KB_KINDS = ("ticket", "shot_added", "run", "enqueue", "drain")
+OUTBOX_STUCK_AFTER = 3                         # failed uploads (not rate limits) before "stuck"
+OUTBOX_KB_FIELDS = ("kind", "ticket", "run_id", "note_id", "base_updated_at", "create_id",
+                    "attempts", "last_error")
 
 DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
 FIELD_RE = re.compile(r"^\*\*(?P<key>[^*]+?):\*\*\s*(?P<value>.*)$")
@@ -574,7 +587,12 @@ def outbox_dir(home=None):
 
 
 def outbox_add(collection_key, content, reason="", home=None, now=None):
-    """Queue one note; returns the file path. Same content twice → same file."""
+    """Queue one release-archive or pod-log note (always a new note); returns the
+    file path. Same content twice → same file. KB ledger / queue writes go through
+    outbox_put (kb_ledger.py outbox-add), which keys them by ticket."""
+    if collection_key in OUTBOX_KB_KEYS:
+        raise ValueError(f"{collection_key} notes are queued with kb_ledger.py outbox-add "
+                         f"(they are keyed by ticket and may be updates)")
     if collection_key not in OUTBOX_KEYS:
         raise ValueError(f"outbox holds only {', '.join(OUTBOX_KEYS)} notes")
     if not (content or "").strip():
@@ -593,9 +611,106 @@ def outbox_add(collection_key, content, reason="", home=None, now=None):
     return path
 
 
+def outbox_ident(entry):
+    """What a KB entry is about: "run:<run id>" for a run note, else "ticket:<TICKET>".
+    Never the title, which changes between re-drafts."""
+    if entry.get("kind") == "run":
+        if not (entry.get("run_id") or "").strip():
+            raise ValueError("a run entry needs run_id")
+        return f"run:{entry['run_id'].strip()}"
+    if not (entry.get("ticket") or "").strip():
+        raise ValueError("a KB outbox entry needs a ticket")
+    return f"ticket:{entry['ticket'].strip().upper()}"
+
+
+def _kb_glob(collection_key, ident):
+    digest = hashlib.sha1(f"{collection_key}\n{ident}".encode()).hexdigest()[:10]
+    return f"*-{collection_key}-k{digest}.json"
+
+
+def outbox_find(collection_key, ident, home=None):
+    """The queued KB entry for (collection, ident) as a dict with "file", or None."""
+    d = outbox_dir(home)
+    for f in sorted(d.glob(_kb_glob(collection_key, ident))) if d.is_dir() else []:
+        try:
+            rec = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if isinstance(rec, dict):
+            return {**rec, "file": str(f)}
+    return None
+
+
+def outbox_put(entry, home=None, now=None):
+    """Queue one KB ledger / queue write; returns the file path. ONE file per
+    (collection, ticket or run id): a newer write replaces the older file. A new
+    note (no note_id) gets a `create_id` UUID that survives the replacement, so
+    a create that landed but errored is never made twice."""
+    key = entry.get("collection_key")
+    if key not in OUTBOX_KB_KEYS:
+        raise ValueError(f"outbox_put takes only {', '.join(OUTBOX_KB_KEYS)} entries")
+    if entry.get("kind") not in OUTBOX_KB_KINDS:
+        raise ValueError(f"unknown KB outbox kind: {entry.get('kind')!r}")
+    if not (entry.get("content") or "").strip():
+        raise ValueError("empty note")
+    ident = outbox_ident(entry)
+    d = outbox_dir(home)
+    kb_paths.self_ignoring(d.parent)
+    d.mkdir(parents=True, exist_ok=True)
+    now = now or _dt.datetime.now().astimezone()
+    old = outbox_find(key, ident, home)
+    rec = {"collection_key": key, "content": entry["content"],
+           "created_at": now.isoformat(timespec="seconds"),
+           "reason": entry.get("reason") or "", "kind": entry["kind"],
+           "ticket": (entry.get("ticket") or "").strip().upper(),
+           "run_id": (entry.get("run_id") or "").strip(),
+           "note_id": (entry.get("note_id") or "").strip(),
+           "base_updated_at": entry.get("base_updated_at") or "",
+           "create_id": "", "attempts": 0, "last_error": ""}
+    if not rec["note_id"]:
+        rec["create_id"] = (old or {}).get("create_id") or entry.get("create_id") or str(uuid.uuid4())
+    for f in d.glob(_kb_glob(key, ident)):
+        f.unlink()
+    digest = hashlib.sha1(f"{key}\n{ident}".encode()).hexdigest()[:10]
+    path = d / f"{now:%Y%m%dT%H%M%S}-{key}-k{digest}.json"
+    path.write_text(json.dumps(rec, indent=1, ensure_ascii=False))
+    return path
+
+
+def outbox_clear(collection_key, ident, home=None):
+    """Remove the queued KB entry for (collection, ident), e.g. after a live write
+    for that ticket succeeded. Returns the removed files."""
+    d = outbox_dir(home)
+    removed = []
+    for f in d.glob(_kb_glob(collection_key, ident)) if d.is_dir() else []:
+        f.unlink()
+        removed.append(str(f))
+    return removed
+
+
+def outbox_fail(file, error="", home=None):
+    """Count one failed upload (not a rate limit) on an outbox file; returns
+    (attempts, stuck)."""
+    d = outbox_dir(home).resolve()
+    p = Path(file).resolve()
+    if p.parent != d or not p.exists():
+        raise ValueError(f"not an outbox file: {file}")
+    rec = json.loads(p.read_text())
+    rec["attempts"] = int(rec.get("attempts") or 0) + 1
+    rec["last_error"] = str(error or "")[:300]
+    p.write_text(json.dumps(rec, indent=1, ensure_ascii=False))
+    return rec["attempts"], rec["attempts"] >= OUTBOX_STUCK_AFTER
+
+
+def outbox_stuck(entry):
+    return int(entry.get("attempts") or 0) >= OUTBOX_STUCK_AFTER
+
+
 def outbox_entries(home=None):
     """Every queued note, oldest first: {file, collection_key, title, content,
-    created_at, reason}. Unreadable files are skipped."""
+    created_at, reason} plus, for a KB entry, kind / ticket / run_id / note_id /
+    base_updated_at / create_id / attempts / last_error. Unreadable files are
+    skipped. An old four-field file is a plain create."""
     d = outbox_dir(home)
     out = []
     if not d.is_dir():
@@ -609,24 +724,40 @@ def outbox_entries(home=None):
                 or not (rec.get("content") or "").strip():
             continue
         title = rec["content"].splitlines()[0].strip()
-        out.append({"file": str(f), "collection_key": rec["collection_key"],
-                    "title": title, "content": rec["content"],
-                    "created_at": rec.get("created_at") or "",
-                    "reason": rec.get("reason") or ""})
+        row = {"file": str(f), "collection_key": rec["collection_key"],
+               "title": title, "content": rec["content"],
+               "created_at": rec.get("created_at") or "",
+               "reason": rec.get("reason") or ""}
+        if rec["collection_key"] in OUTBOX_KB_KEYS:
+            if rec.get("kind") not in OUTBOX_KB_KINDS:
+                continue                       # a KB file this version cannot place
+            row.update({k: rec.get(k) or ("" if k != "attempts" else 0)
+                        for k in OUTBOX_KB_FIELDS})
+        out.append(row)
     return out
 
 
-def outbox_split(entries, ready_keys=None):
+def outbox_split(entries, ready_keys=None, kb_cap=None):
     """(ready, waiting). With `ready_keys` (a comma-separated string or list), an
     entry whose collection id this run does not have waits: uploading it without
     an id would make a loose note (Mem ignores an unknown collection id) and drop
-    a queued pod log from the duplicate check. None = every entry is ready."""
+    a queued pod log from the duplicate check. None = every entry is ready.
+    Stuck entries are never ready (see outbox_stuck; list them apart). `kb_cap`
+    (a release run): at most that many KB entries are ready, oldest first, after
+    the run's own archive / pod-log entries; the rest wait for a later run."""
+    live = [e for e in entries if not outbox_stuck(e)]
     if ready_keys is None:
-        return list(entries), []
-    have = {k.strip() for k in (ready_keys.split(",") if isinstance(ready_keys, str) else ready_keys)
-            if k and k.strip()}
-    return ([e for e in entries if e["collection_key"] in have],
-            [e for e in entries if e["collection_key"] not in have])
+        ready, waiting = list(live), []
+    else:
+        have = {k.strip() for k in (ready_keys.split(",") if isinstance(ready_keys, str) else ready_keys)
+                if k and k.strip()}
+        ready = [e for e in live if e["collection_key"] in have]
+        waiting = [e for e in live if e["collection_key"] not in have]
+    if kb_cap is not None:
+        plain = [e for e in ready if e["collection_key"] not in OUTBOX_KB_KEYS]
+        kb = [e for e in ready if e["collection_key"] in OUTBOX_KB_KEYS]
+        ready, waiting = plain + kb[:max(0, kb_cap)], waiting + kb[max(0, kb_cap):]
+    return ready, waiting
 
 
 def outbox_done(files, home=None):
@@ -760,6 +891,9 @@ def cmd_outbox(args):
             contents.append((args.key, _read_text_file(args.content_file, "note")))
         if args.writes_file:
             data = json.loads(Path(args.writes_file).read_text())
+            if not isinstance(data, dict):
+                raise ValueError("a KB writes file (a list) is queued with "
+                                 "kb_ledger.py outbox-add --writes-file <file> --only <indexes>")
             for w in data.get("writes") or []:
                 key = w.get("collection_key") or data.get("collection_key") or args.key
                 contents.append((key, w.get("content") or ""))
@@ -778,11 +912,32 @@ def cmd_outbox(args):
     elif args.action == "list":
         entries = outbox_entries()
         keys = sorted({e["collection_key"] for e in entries})
-        ready, waiting = outbox_split(entries, args.ready_keys)
-        print(json.dumps({"entries": ready, "waiting": waiting, "keys": keys},
-                         indent=2, ensure_ascii=False))
+        ready, waiting = outbox_split(entries, args.ready_keys, args.kb_cap)
+        stuck = [e for e in entries if outbox_stuck(e)]
+        # KB entries are never in `entries`: they may be updates and must be reconciled
+        # against Mem first (kb_ledger.py outbox-plan, mem-calls rule 2b), not created blind.
+        kb = [e for e in ready if e["collection_key"] in OUTBOX_KB_KEYS]
+        ready = [e for e in ready if e["collection_key"] not in OUTBOX_KB_KEYS]
+        print(json.dumps({"entries": ready, "kb": kb, "waiting": waiting, "stuck": stuck,
+                          "keys": keys, "path": str(outbox_dir())}, indent=2, ensure_ascii=False))
         emit_result({"ok": True, "action": "outbox-list", "count": len(ready),
-                     "waiting": len(waiting), "keys": keys, "error": None})
+                     "kb": len(kb), "waiting": len(waiting), "stuck": len(stuck), "keys": keys,
+                     "path": str(outbox_dir()), "error": None})
+    elif args.action == "fail":
+        if len(args.files) != 1:
+            raise ValueError("outbox fail takes exactly one file")
+        attempts, stuck = outbox_fail(args.files[0], args.error)
+        print(json.dumps({"file": args.files[0], "attempts": attempts, "stuck": stuck}, indent=2))
+        emit_result({"ok": True, "action": "outbox-fail", "attempts": attempts,
+                     "stuck": stuck, "error": None})
+    elif args.action == "clear":
+        if args.key not in OUTBOX_KB_KEYS or not args.ident:
+            raise ValueError("outbox clear needs --key kb_ledger|kb_queue and --ident "
+                             "ticket:<ID> or run:<run id>")
+        removed = outbox_clear(args.key, args.ident)
+        print(json.dumps({"removed": removed}, indent=2))
+        emit_result({"ok": True, "action": "outbox-clear", "removed": len(removed),
+                     "error": None})
     else:
         removed = outbox_done(args.files)
         print(json.dumps({"removed": removed}, indent=2))
@@ -852,8 +1007,14 @@ def main():
                     "(default: stdout)")
 
     p3 = sub.add_parser("outbox", help="Queue / list / clear Mem writes Mem refused")
-    p3.add_argument("action", choices=("add", "list", "done"))
-    p3.add_argument("files", nargs="*", help="done: the outbox files Mem accepted")
+    p3.add_argument("action", choices=("add", "list", "done", "fail", "clear"))
+    p3.add_argument("files", nargs="*", help="done: the outbox files Mem accepted; "
+                                             "fail: the one file whose upload failed")
+    p3.add_argument("--error", default="", help="fail: the error Mem returned")
+    p3.add_argument("--ident", default="",
+                    help="clear: ticket:<ID> or run:<run id> of the KB entry to remove")
+    p3.add_argument("--kb-cap", type=int, default=None,
+                    help="list: at most this many KB entries are ready (release runs pass 5)")
     p3.add_argument("--key", choices=OUTBOX_KEYS, default="",
                     help="add: the collection the note belongs to")
     p3.add_argument("--content-file", default="", help="add: the note body")

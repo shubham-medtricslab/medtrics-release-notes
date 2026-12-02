@@ -54,7 +54,7 @@ Never update or reinstall the plugin yourself.
 
 ### 1 — Gather (Optimus only)
 
-First, Mem: `python3 $P/release_archive.py outbox list`, then `python3 $P/mem_ids.py need pod_map pod_log <the outbox's keys>` (the outbox may hold a release archive note, which needs the `release_archive` id), plus the one-walk lookup if anything is under `missing` (never for `absent`), then upload the outbox with `--ready-keys`, as the `mem-calls` skill describes. Skip the upload in `dry-run`. Then:
+First, Mem: `python3 $P/release_archive.py outbox list`, then `python3 $P/mem_ids.py need pod_map pod_log <the outbox's keys>` (the outbox may hold a release archive note, which needs the `release_archive` id), plus the one-walk lookup if anything is under `missing` (never for `absent`), then upload the outbox with `--ready-keys`, as the `mem-calls` skill describes. KB notes in it (`kb` in the list) follow rule 2b, with `kb_ledger.py outbox-plan --kb-cap 5`. Skip the upload in `dry-run`. Then:
 
 ```bash
 python3 $P/gather_notes_data_optimus.py tickets <ids> --no-mrs --exact --include-description \

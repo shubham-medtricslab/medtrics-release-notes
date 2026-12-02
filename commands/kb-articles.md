@@ -28,6 +28,7 @@ can't place) and `kb-writer` (Sonnet, one call per writer group, all in parallel
 /kb-articles demo-data done <ids>            # mark those records deleted after you removed them
 /kb-articles check-routes                    # walk every demo route in Chrome and say which ones the capture can use (no articles)
 /kb-articles shot-added M1-1245 --by "Lay"   # you added the missing screenshot by hand: mark the article drafted
+/kb-articles replay kb-20261201-1919         # rebuild the ledger notes a finished run never saved to Mem (run ids or folders)
 ```
 
 Flags (combine with any mode):
@@ -49,8 +50,8 @@ starts in `--from-release` mode, shows its plan and asks y/n. Say no and they
 stay queued for a later `/kb-articles pending`.
 
 **Every mode starts with the Version check** (Step 00 under Flow below) —
-`recheck`, `demo-data`, `--kb-queue` and a full run alike — before its first
-step.
+`recheck`, `demo-data`, `--kb-queue`, `replay` and a full run alike — before its
+first step.
 
 ## Re-check a run: `recheck <run_id>`
 
@@ -120,9 +121,31 @@ note `drafted`. No browser, no agents, no files.
 2. `$KB_PY $K/kb_ledger.py shot-added --ticket <ids> --by "<name>" --ledger-notes $RUN/ledger_notes.json --out $RUN/shot_added.json`
    (several ids comma-separated; a ticket that is not `needs-manual-screenshot`
    is refused and named).
-3. Perform the writes per the `kb-ledger` skill: one `update_note` per ticket,
-   by its saved id. If Mem refuses it, it waits in the outbox like any other
-   ledger write. Say which tickets were marked.
+3. Perform the writes per the `kb-ledger` skill (Writing): `get_note`, then
+   `update_note`, per ticket. Then `outbox-settle --writes-file $RUN/shot_added.json
+   --failed <indexes>`: a write Mem did not take waits in the outbox and is
+   uploaded by the next run. A ticket whose ledger note is itself still waiting
+   in the outbox is marked there (the script says so) and needs no Mem call.
+   Say which tickets were marked.
+
+## Notes a run never saved: `replay <run ids or folders>`
+
+When a finished run's ledger notes did not reach Mem (so `pending` lists tickets
+that already have an article), this rebuilds them from the run's `run.json`. No
+browser, no agents, no drafting.
+
+1. Step 00 (version check), then the Mem probe, the ledger and queue collections
+   and their dumps, and the outbox upload, as in Step 0 item 6 (no setup step,
+   no Chrome).
+2. A run id (`kb-20261201-1919`) means `<folder>/.kb-runs/<run id>`; a path is
+   used as given. Several may be passed.
+3. Run `kb_ledger.py replay` as the `kb-ledger` skill shows ("Replay"), show its
+   table, and ask **"Write these <N> notes to the KB ledger?"**. Nothing is
+   written before a yes.
+4. On yes, perform `$RUN/replay_writes.json` by the skill's Writing rules, then
+   `outbox-settle`. Say how many notes were written, how many are waiting in the
+   outbox, and which run folders were not found. A ticket whose run folder is
+   gone cannot be replayed: say so, and that its note has to be written by hand.
 
 ## Queue only: `--kb-queue <ids>`
 
@@ -132,7 +155,9 @@ needs only Optimus (no GitLab) and Mem:
 1. Mem probe and the queue + ledger collections, as in Step 0 (no setup step).
 2. `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/release/gather_notes_data_optimus.py tickets <ids> --task-types feature,critical_feature --no-mrs --output $RUN/data.json`
 3. `python3 $K/kb_ledger.py enqueue --data $RUN/data.json --source manual --date $TODAY --ids <ids> --ledger-notes $RUN/ledger_notes.json --queue-notes $RUN/queue_notes.json --out $RUN/queue_writes.json`
-4. Perform the `create_note` writes (kb-ledger skill), then show the table the
+4. Perform the `create_note` writes (kb-ledger skill), then `outbox-settle
+   --writes-file $RUN/queue_writes.json --failed <indexes>` (a write Mem did not
+   take waits in the outbox and still counts as queued). Then show the table the
    script printed — one row per id: queued, already queued, or why not (not a
    feature, not found in Optimus, already has an article). `/kb-articles
    pending` drafts them later.
@@ -284,6 +309,23 @@ path you hand an agent is an absolute path under `$RUN`.
    `archive_notes.json`), plus the "KB Demo Data" collection (`mem.kb_demo`;
    created when missing) as `demo_notes.json` whenever capture will run.
 
+   **If Mem refuses a dump read** (a rate limit): `python3
+   ${CLAUDE_PLUGIN_ROOT}/scripts/release/mem_ids.py wait 30`, retry; `wait 90`,
+   retry. Still refused → print `KB: Mem is rate-limiting; nothing was drafted.
+   Try again later.` and stop. Never save an empty dump for a read that failed:
+   every ticket would look undrafted.
+
+   **Then upload the outbox** (`kb-ledger` skill, "Uploading the outbox";
+   `mem-calls` rule 2b): `kb_ledger.py outbox-plan` with the ledger and queue
+   dumps just read, then each step. This runs in every mode that read those
+   dumps: a full run, `pending`, `since`, `recheck`, `--kb-queue`, `shot-added`
+   (ledger only) and `replay`. `demo-data` and `check-routes` do not upload.
+   `dry-run` passes `--dry-run` and writes nothing. If anything was written, read
+   the ledger and queue dumps again so they carry the new notes. Print `Outbox:
+   uploaded <N> pending note(s) to Mem.` and, when some are left, `Outbox: <K>
+   note(s) still waiting at <path>.` A refused upload never stops the run: the
+   notes that are still queued count as written anyway.
+
 ### Step 1 — Select
 
 ```bash
@@ -292,7 +334,7 @@ $KB_PY $K/kb_ledger.py index --ledger-notes $RUN/ledger_notes.json --out $RUN/le
 
 Ticket ids:
 - an id list (`M1-1520,M1-1256`, comma-separated, no keyword) → as given. Anything
-  that is not `pending`, `since <date>`, `recheck` or `demo-data` is read as the id list.
+  that is not `pending`, `since <date>`, `recheck`, `replay` or `demo-data` is read as the id list.
 - `since <date>` → `$KB_PY $K/kb_ledger.py since --archive-notes $RUN/archive_notes.json --date <date>`
 - `pending` → `$KB_PY $K/kb_ledger.py pending --archive-notes $RUN/archive_notes.json --ledger-notes $RUN/ledger_notes.json --queue-notes $RUN/queue_notes.json [--retry-partial]`
   (the queue first-class, the release archive as the safety net), then
@@ -796,9 +838,19 @@ Pass `--retry-partial` here whenever the run was started with it: the re-drafted
 ticket's note is then updated. Without it a note already marked `partial` is
 left as it was. Never add `--force` yourself to get around that.
 
-Perform the writes per the `kb-ledger` skill (create / update by version; one
-retry; manual-paste fallback). Failed tickets get a `failed` note so the next run
-retries them.
+Perform the writes per the `kb-ledger` skill (Writing): a create is followed by
+the landed check; an update reads the note first (`get_note`) for its version.
+Try every write once, even if Mem refused a call earlier in this run. Failed
+tickets get a `failed` note so the next run retries them. Then, always:
+
+```bash
+$KB_PY $K/kb_ledger.py outbox-settle --writes-file $RUN/ledger_writes.json \
+    --failed <indexes of the writes Mem did not take, "" when all went through> --reason "<why>"
+```
+
+A write Mem did not take is saved to the outbox, counts as written on this
+machine, and is uploaded at the start of the next run. Nothing is printed for a
+manual paste unless `outbox-settle` itself fails.
 
 Then mark the queue entries of every ticket this run drafted (`drafted`,
 `needs-manual-screenshot` or `partial` in `run.json`) as drained — failed tickets
@@ -809,8 +861,9 @@ $KB_PY $K/kb_ledger.py drain --tickets <drafted ids> --queue-notes $RUN/queue_no
     --run-id $RUN_ID --date $TODAY --out $RUN/queue_drain.json
 ```
 
-Perform those `update_note` writes the same way. A ticket that was never queued
-(a manual id-list run) simply has nothing to drain.
+Perform those writes the same way (`get_note`, then `update_note`), then
+`outbox-settle --writes-file $RUN/queue_drain.json --failed <indexes>`. A ticket
+that was never queued (a manual id-list run) simply has nothing to drain.
 
 ### Step 10 — Report
 
@@ -829,6 +882,9 @@ PDF warnings, the token estimate and the **estimated cost** (the table's
 "Est. cost" column per ticket and the run total — say it is an estimate that
 leaves out the main chat). If demo records were saved, list them (ticket, link,
 date) and remind the owner that `/kb-articles demo-data` lists every live one.
+If any ledger or queue note went to the outbox, say how many and where (the
+`path` `outbox-settle` printed), and that the next run uploads them; print any
+"stuck" line `outbox-plan` gave at Step 0 again here.
 Offer the files for download.
 
 **Downloads cleanup** (only when capture ran): ask once, "Delete this run's N
@@ -873,8 +929,11 @@ can delete it yourself. A later run's sweep moves any leftovers into that run.
 | Gates still refuse after two retries | `failed`; no file written for it |
 | A ticket has no merge request | Skipped as "code missing"; the run continues; listed in the end table |
 | An id isn't returned by Optimus | Listed as "not found in Optimus"; the run continues |
-| Ledger write fails | One retry, then print the note for a manual paste |
-| Queue drain write fails | One retry, then say so; the next `pending` sees the ledger note and skips the ticket anyway |
+| Mem refuses a ledger, queue or archive read at Step 0 (rate limit) | Wait 30s, then 90s. Still refused → stop: nothing is drafted. Never treated as an empty collection |
+| Ledger or queue write fails (Step 9, `shot-added`, `--kb-queue`, `replay`) | Rate limit: one 30s / 90s wait cycle per run. Other errors: one retry. Then `outbox-settle` saves it to the outbox: it counts as written here and the next run of any command uploads it |
+| A queued note changed in Mem while it waited | `outbox-merge` keeps the newer Mem note and re-applies only the queued change; a published note is never replaced. A dropped note is named in one line |
+| A queued note fails three uploads (not a rate limit) | It is "stuck": no longer tried, no longer counts as written, printed on every run for a manual paste; `release_archive.py outbox done <file>` after pasting |
+| `pending` lists tickets that already have an article | Their ledger notes never reached Mem: `/kb-articles replay <run ids>` rebuilds them from the run folders |
 | `--from-release` files missing (`/tmp/release_slack_*` gone) | Fall back to the normal gather for the same ids |
 | User says no at the preview of a release hand-off | Nothing drafted; the tickets stay on the queue for `/kb-articles pending` |
 

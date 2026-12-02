@@ -28,6 +28,25 @@ import kb_fixtures  # noqa: F401  (puts scripts/kb on sys.path)
 import kb_inputs
 import kb_ledger as L
 
+_HOME = None
+
+
+def setUpModule():
+    """The ledger commands also read the local outbox: give these tests an empty folder."""
+    global _HOME
+    import os
+    _HOME = (tempfile.TemporaryDirectory(), os.environ.get("KB_HOME"))
+    os.environ["KB_HOME"] = _HOME[0].name
+
+
+def tearDownModule():
+    import os
+    if _HOME[1] is None:
+        os.environ.pop("KB_HOME", None)
+    else:
+        os.environ["KB_HOME"] = _HOME[1]
+    _HOME[0].cleanup()
+
 
 def ledger_note(ticket, status, title="How to Do It", generated="2026-10-20", nid="n1",
                 version=3, published=""):

@@ -32,8 +32,27 @@ computes the writes; the orchestrator performs the Mem calls.
   queue-summaries Queue dump -> a release-format summaries file of the pending
                   entries (client title + summary) for kb_inputs.py --summaries.
 
+  outbox-settle   After a writes file was performed: queue the writes Mem did not
+                  take (`--failed i,j` or `all`) in the local outbox and clear the
+                  outbox entry of every write that went through.
+  outbox-plan     The queued ledger / queue notes against a (title-only) list of
+                  each collection -> per note: create, fetch (get_note, then
+                  outbox-merge), drop, or wait. No Mem call.
+  outbox-merge    One queued note + Mem's current note (get_note) -> the final
+                  write. Never undoes a newer edit; keeps `Published as`; never
+                  replaces a published note.
+  replay          run.json of finished runs + fresh dumps -> the ledger notes Mem
+                  does not have (newest run per ticket), run notes, drained marks.
+
+Ledger and queue notes waiting in the local outbox (release_archive.py outbox,
+keys kb_ledger / kb_queue) are added to every ledger / queue dump read here, so a
+write Mem refused still counts on this machine. Every ledger / queue write
+carries `kind`, `ticket`, `run_id` and, for an update, `base_updated_at` (Mem's
+`updated_at` of the note it was built from). `list_notes` returns no `version`:
+the orchestrator reads it with `get_note` before an update.
+
 A "dump" is the orchestrator's saved `list_notes` response for a collection
-(`{"notes": [{id, version, content}, ...]}`, a bare list, or a missing file
+(`{"notes": [{id, updated_at, content}, ...]}`, a bare list, or a missing file
 for an empty collection). A "writes" file is a JSON list of
 `{"action": "create"|"update", "collection": "ledger"|"catalogue"|"queue",
 "note_id", "version", "title", "content"}` for the orchestrator to perform.
@@ -228,6 +247,10 @@ def parse_ledger_note(note):
     if isinstance(note, dict):
         rec["note_id"] = note.get("id") or note.get("note_id") or ""
         rec["version"] = note.get("version")
+        rec["updated_at"] = note.get("updated_at") or ""
+        if note.get("queued_file"):
+            rec["queued_file"] = note["queued_file"]     # waiting in the local outbox
+            rec["queued_kind"] = note.get("queued_kind") or ""
     return rec
 
 
@@ -271,6 +294,10 @@ def parse_queue_note(note):
     if isinstance(note, dict):
         rec["note_id"] = note.get("id") or note.get("note_id") or ""
         rec["version"] = note.get("version")
+        rec["updated_at"] = note.get("updated_at") or ""
+        if note.get("queued_file"):
+            rec["queued_file"] = note["queued_file"]     # waiting in the local outbox
+            rec["queued_kind"] = note.get("queued_kind") or ""
     return rec
 
 
@@ -406,6 +433,12 @@ def prior_line(priors):
 
 
 # ── writes ───────────────────────────────────────────────────────────────────
+def _base_time(have):
+    """Mem's `updated_at` of the note a write is based on ("" for a note that is only
+    in the outbox). The orchestrator compares it with get_note before an update."""
+    return "" if have.get("queued_file") else (have.get("updated_at") or "")
+
+
 def ledger_writes(records, ledger, force=False, retry_partial=False):
     """create for a ticket with no note; update (with its version) when --force
     re-drafted a ticket that already has one, or when --retry-partial re-drafted one
@@ -415,7 +448,9 @@ def ledger_writes(records, ledger, force=False, retry_partial=False):
     for rec in records:
         content = render_ledger_note(rec)
         have = ledger.get(rec["ticket"].upper())
-        if have and have.get("note_id"):
+        meta = {"kind": "ticket", "ticket": rec["ticket"], "run_id": rec.get("run") or ""}
+        # a note waiting in the local outbox (queued_file) is a note too: same done guard
+        if have and (have.get("note_id") or have.get("queued_file")):
             if not force and have.get("status") in DONE \
                     and not (retry_partial and have.get("status") == "partial"
                              and rec.get("status") != "failed"):
@@ -423,12 +458,14 @@ def ledger_writes(records, ledger, force=False, retry_partial=False):
             if have.get("published_as") and not rec.get("published_as"):
                 rec = {**rec, "published_as": have["published_as"]}
                 content = render_ledger_note(rec)
+        if have and have.get("note_id"):
             writes.append({"action": "update", "collection": "ledger",
                            "note_id": have["note_id"], "version": have.get("version"),
-                           "title": ledger_title(rec), "content": content})
+                           "base_updated_at": _base_time(have),
+                           "title": ledger_title(rec), "content": content, **meta})
         else:
             writes.append({"action": "create", "collection": "ledger",
-                           "title": ledger_title(rec), "content": content})
+                           "title": ledger_title(rec), "content": content, **meta})
     return writes
 
 
@@ -437,17 +474,34 @@ def shot_added_write(ticket, ledger, by, date):
     says needs-manual-screenshot becomes drafted, its Screenshots line saying who added
     the picture and when. -> (write, "") or (None, why not)."""
     have = ledger.get(str(ticket).upper())
-    if not have or not have.get("note_id"):
+    if not have or not (have.get("note_id") or have.get("queued_file")):
         return None, f"{ticket} has no ledger note"
     if have.get("status") != MANUAL:
         return None, f"{ticket} is '{have.get('status')}', not '{MANUAL}'"
-    rec = {k: v for k, v in have.items() if k not in ("note_id", "version")}
+    rec = shot_added_record(have, f"manual screenshot added by {by} on {date}")
+    w = {"action": "update" if have.get("note_id") else "create", "collection": "ledger",
+         "title": ledger_title(rec), "content": render_ledger_note(rec),
+         "kind": "shot_added", "ticket": have["ticket"], "run_id": have.get("run") or ""}
+    if have.get("note_id"):
+        w.update(note_id=have["note_id"], version=have.get("version"),
+                 base_updated_at=_base_time(have))
+    if have.get("queued_file"):
+        w["queued_file"] = have["queued_file"]      # the note is only in the outbox: edit it there
+    return w, ""
+
+
+_LOCAL_KEYS = ("note_id", "version", "updated_at", "queued_file", "queued_kind")
+SHOT_MARK_RE = re.compile(r"manual screenshot added by .+? on \d{4}-\d{2}-\d{2}")
+
+
+def shot_added_record(have, mark):
+    """`have` (a parsed needs-manual-screenshot note) as drafted, with `mark`
+    ("manual screenshot added by <name> on <date>") on its Screenshots line."""
+    rec = {k: v for k, v in have.items() if k not in _LOCAL_KEYS}
     rec["status"] = "drafted"
     shots = re.sub(r",?\s*\d+ to add by hand", "", str(rec.get("screenshots") or "")).strip()
-    rec["screenshots"] = (shots + "; " if shots and shots != NONE else "") + f"manual screenshot added by {by} on {date}"
-    return {"action": "update", "collection": "ledger", "note_id": have["note_id"],
-            "version": have.get("version"), "title": ledger_title(rec),
-            "content": render_ledger_note(rec)}, ""
+    rec["screenshots"] = (shots + "; " if shots and shots != NONE else "") + mark
+    return rec
 
 
 def _summary_map(summaries):
@@ -520,10 +574,13 @@ def drain_writes(tickets, queue_notes, run_id, date):
         if not rec or rec["ticket"].upper() not in want or rec.get("status") != "pending" \
                 or not rec.get("note_id"):
             continue
+        base = _base_time(rec)
         rec = {**rec, "status": "drained", "drained_by": run_id, "drained": date}
         writes.append({"action": "update", "collection": "queue",
                        "note_id": rec["note_id"], "version": rec.get("version"),
-                       "title": queue_title(rec), "content": render_queue_note(rec)})
+                       "base_updated_at": base,
+                       "title": queue_title(rec), "content": render_queue_note(rec),
+                       "kind": "drain", "ticket": rec["ticket"], "run_id": run_id})
     return writes
 
 
@@ -593,9 +650,308 @@ def catalogue_from_csv(path):
 
 
 # ── CLI ──────────────────────────────────────────────────────────────────────
+# ── outbox: ledger / queue writes Mem refused ────────────────────────────────
+KB_KEY = {"ledger": "kb_ledger", "queue": "kb_queue"}
+
+
+def with_outbox(notes, which, home=None):
+    """`notes` (a ledger or queue dump) plus the notes waiting in the local outbox,
+    so a write Mem refused still counts on this machine: a queued update replaces
+    the dump's note with the same id, a queued new note is added (no id). Stuck
+    entries (3 failed uploads) are left out: their tickets show as not done again.
+    Never used for archive, catalogue, demo or seed dumps."""
+    key = KB_KEY[which]
+    out = list(notes)
+    for e in RA.outbox_entries(home):
+        if e["collection_key"] != key or RA.outbox_stuck(e):
+            continue
+        nid = e.get("note_id") or ""
+        if nid:
+            out = [x for x in out if (x.get("id") or x.get("note_id")) != nid]
+        out.append({"id": nid, "content": e["content"], "updated_at": e.get("created_at") or "",
+                    "queued_file": e["file"], "queued_kind": e.get("kind") or ""})
+    return out
+
+
+def queued_count(home=None):
+    return sum(1 for e in RA.outbox_entries(home)
+               if e["collection_key"] in RA.OUTBOX_KB_KEYS and not RA.outbox_stuck(e))
+
+
+def write_entry(w, reason=""):
+    """One KB write (from writes / shot-added / drain / enqueue) as an outbox entry.
+    Only ledger and queue writes; kind / ticket / run id come from the write, or are
+    read from its content for a writes file made by an older version."""
+    coll = w.get("collection")
+    if coll not in KB_KEY:
+        raise ValueError(f"only ledger and queue writes go to the outbox, not {coll!r}")
+    kind, ticket, run_id = w.get("kind") or "", w.get("ticket") or "", w.get("run_id") or ""
+    title = (w.get("title") or (w.get("content") or "").splitlines()[0]).strip()
+    if not kind:
+        if coll == "ledger" and title.startswith(RUN_PREFIX):
+            kind, run_id = "run", title.split(SEP)[-1].strip()
+        elif coll == "ledger":
+            kind = "ticket"
+        else:
+            kind = "enqueue" if w.get("action") == "create" else "drain"
+    if kind != "run" and not ticket:
+        rec = (parse_ledger_note if coll == "ledger" else parse_queue_note)(w.get("content") or "")
+        ticket = (rec or {}).get("ticket") or ""
+    return {"collection_key": KB_KEY[coll], "kind": kind, "ticket": ticket, "run_id": run_id,
+            "content": w.get("content") or "", "note_id": w.get("note_id") or "",
+            "base_updated_at": w.get("base_updated_at") or "", "reason": reason}
+
+
+def settle_writes(writes, failed, reason="", home=None):
+    """After a writes file was performed: queue the writes that failed (`failed`:
+    indexes, or "all") and clear the outbox entry of every write that went through,
+    so an older queued note for that ticket can never upload later. -> (queued files,
+    cleared count, refused [(index, why)])."""
+    bad = set(range(len(writes))) if failed == "all" else {int(i) for i in failed}
+    queued, cleared, refused = [], 0, []
+    for i, w in enumerate(writes):
+        try:
+            e = write_entry(w, reason)
+        except ValueError as err:
+            if i in bad:
+                refused.append((i, str(err)))
+            continue
+        if i in bad:
+            queued.append(str(RA.outbox_put(e, home)))
+        else:
+            cleared += len(RA.outbox_clear(e["collection_key"], RA.outbox_ident(e), home))
+    return queued, cleared, refused
+
+
+def _when(s):
+    """An ISO time as an aware datetime, or None."""
+    try:
+        t = _dt.datetime.fromisoformat(str(s or "").strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return t if t.tzinfo else t.astimezone()
+
+
+def _line1(n):
+    return (n.get("title") or ((n.get("content") or "").splitlines() or [""])[0]).strip()
+
+
+def _note_id(n):
+    return n.get("id") or n.get("note_id") or ""
+
+
+def _for_ticket(notes, prefix, ticket):
+    pat = re.compile(re.escape(prefix) + re.escape(ticket.strip()) + r"(?![\w-])", re.I)
+    return [n for n in notes if _note_id(n) and pat.match(_line1(n))]
+
+
+def _pick_note(hits, note_id=""):
+    """The Mem note an entry belongs to: its own id when still listed, else the most
+    recently updated one."""
+    for n in hits:
+        if note_id and _note_id(n) == note_id:
+            return n
+    return max(hits, key=lambda n: str(n.get("updated_at") or "")) if hits else None
+
+
+def outbox_plan(entries, ledger_notes=None, queue_notes=None):
+    """What to do with each queued KB entry, from a (title-only is enough) list of
+    each collection - no Mem call here. Steps: create (a new note, with its fixed
+    create_id), fetch (Mem has a note for it: get_note, then outbox-merge decides),
+    drop (nothing left to write), wait (this run cannot decide: no list of that
+    collection, or the ledger list has no content to say whether a ticket is done)."""
+    steps = []
+    have_content = bool(ledger_notes) and any((n.get("content") or "").strip() for n in ledger_notes)
+    done = {k for k, v in ledger_index(ledger_notes or []).items() if v.get("status") in DONE} \
+        if have_content else set()
+    for e in entries:
+        key, kind, t = e["collection_key"], e.get("kind"), (e.get("ticket") or "").upper()
+        notes = ledger_notes if key == "kb_ledger" else queue_notes
+        step = {"file": e["file"], "collection_key": key, "kind": kind, "ticket": e.get("ticket") or "",
+                "run_id": e.get("run_id") or "", "title": e["title"]}
+        if notes is None:
+            steps.append({**step, "step": "wait", "why": "that collection was not listed this run"})
+            continue
+        if kind == "run":
+            hit = [n for n in notes if _line1(n).startswith(RUN_PREFIX)
+                   and _line1(n).endswith(e.get("run_id") or "\0")]
+            steps.append({**step, "step": "drop", "why": "the run note is already in Mem"} if hit
+                         else {**step, "step": "create"})
+        elif kind in ("ticket", "shot_added"):
+            hit = _pick_note(_for_ticket(notes, LEDGER_PREFIX, t), e.get("note_id"))
+            steps.append({**step, "step": "fetch", "note_id": _note_id(hit)} if hit
+                         else {**step, "step": "create"})
+        elif kind == "enqueue":
+            if _for_ticket(notes, QUEUE_PREFIX, t):
+                steps.append({**step, "step": "drop", "why": "already on the KB Queue"})
+            elif ledger_notes is None:
+                steps.append({**step, "step": "wait", "why": "the ledger was not listed this run"})
+            elif t in done:
+                steps.append({**step, "step": "drop", "why": "the ticket already has an article"})
+            elif not have_content and _for_ticket(ledger_notes, LEDGER_PREFIX, t):
+                steps.append({**step, "step": "wait",
+                              "why": "has a ledger note; /kb-articles decides if it is done"})
+            else:
+                steps.append({**step, "step": "create"})
+        else:                                           # drain
+            hit = _pick_note(_for_ticket(notes, QUEUE_PREFIX, t), e.get("note_id"))
+            steps.append({**step, "step": "fetch", "note_id": _note_id(hit)} if hit
+                         else {**step, "step": "drop", "why": "its queue note is gone"})
+    return steps
+
+
+def _entry_create(entry_path):
+    """The create step for an outbox file, giving it a create_id if it has none (an
+    update whose note is gone becomes a new note)."""
+    p = Path(entry_path)
+    rec = json.loads(p.read_text())
+    if not rec.get("create_id"):
+        import uuid
+        rec["create_id"] = str(uuid.uuid4())
+        rec["note_id"] = ""
+        p.write_text(json.dumps(rec, indent=1, ensure_ascii=False))
+    return {"step": "create", "file": str(p), "collection_key": rec["collection_key"],
+            "create_id": rec["create_id"], "content": rec["content"]}
+
+
+def _note_of(resp):
+    """The note dict inside a saved get_note response."""
+    if isinstance(resp, dict):
+        if "content" in resp and (resp.get("id") or resp.get("note_id")):
+            return resp
+        for k in ("note", "result", "data"):
+            got = _note_of(resp.get(k))
+            if got:
+                return got
+    return None
+
+
+def outbox_merge(entry, note):
+    """One queued entry against Mem's current note (a get_note result) -> the final
+    step: {"step": "update", note_id, version, content}, {"step": "create"} (a
+    trashed ledger note is written again as a new note) or {"step": "drop", why}.
+
+    Mem unchanged since the entry was queued -> the queued content. Mem changed
+    since -> Mem's note is the base and only the queued change is re-applied: the
+    "photo added" mark while Mem still says needs-manual-screenshot, the drained
+    mark while Mem's queue note is still pending, a done ticket note only over a
+    note that is not done. `Published as` always comes from Mem, and a published
+    note is never replaced."""
+    kind, queue = entry.get("kind"), entry["collection_key"] == "kb_queue"
+    if note is None:
+        return {"step": "drop", "why": "Mem returned no note"}
+    if note.get("trashed_at"):
+        return {"step": "drop", "why": "its queue note is in the trash"} if queue \
+            else {"step": "create"}
+    version = note.get("version")
+    if not isinstance(version, int) or version < 1:
+        return {"step": "wait", "why": "get_note gave no version"}
+    mem_t, q_t = _when(note.get("updated_at")), _when(entry.get("created_at"))
+    changed = not (mem_t and q_t and mem_t <= q_t)       # unknown times count as changed
+    parse, render = (parse_queue_note, render_queue_note) if queue \
+        else (parse_ledger_note, render_ledger_note)
+    mem, mine = parse(note.get("content") or ""), parse(entry.get("content") or "")
+    up = {"step": "update", "note_id": _note_id(note), "version": version}
+    if mine is None:
+        return {"step": "drop", "why": "the queued note cannot be read"}
+    if mem is None:                                      # not a KB note any more: leave it alone
+        return {"step": "drop", "why": "the Mem note is no longer a KB note"}
+    if queue:                                            # drain
+        if mem.get("status") != "pending":
+            return {"step": "drop", "why": f"Mem's queue note is already {mem.get('status') or 'changed'}"}
+        rec = {**mem, "status": "drained", "drained_by": mine.get("drained_by") or "",
+               "drained": mine.get("drained") or ""}
+        return {**up, "content": render_queue_note({k: v for k, v in rec.items() if k not in _LOCAL_KEYS})}
+    if mem.get("status") == "published":
+        return {"step": "drop", "why": "Mem's note is published"}
+    keep = mem.get("published_as") or mine.get("published_as") or ""
+    if kind == "shot_added":
+        if mem.get("status") != MANUAL:
+            return {"step": "drop", "why": f"Mem's note is already {mem.get('status') or 'changed'}"}
+        m = SHOT_MARK_RE.search(mine.get("screenshots") or "")
+        rec = shot_added_record(mem, m.group(0)) if (changed and m) \
+            else {k: v for k, v in mine.items() if k not in _LOCAL_KEYS}
+        return {**up, "content": render({**rec, "published_as": keep})}
+    if changed and (mem.get("status") in DONE or mine.get("status") not in DONE):
+        return {"step": "drop", "why": f"Mem has a newer note ({mem.get('status') or 'no status'})"}
+    rec = {k: v for k, v in mine.items() if k not in _LOCAL_KEYS}
+    return {**up, "content": render({**rec, "published_as": keep})}
+
+
+# ── replay: rebuild lost ledger notes from run folders ───────────────────────
+def _run_files(paths):
+    out = []
+    for raw in paths:
+        p = Path(raw)
+        p = p / "run.json" if p.is_dir() else p
+        if p.is_file():
+            out.append(p)
+    return out
+
+
+def replay(runs, ledger_notes, queue_notes, date):
+    """(writes, rows, manual): the ledger notes of finished runs that Mem does not
+    have. `runs` are run.json dicts. A ticket in several runs uses the newest run
+    (run ids sort by date and time). Skipped: a ticket whose Mem note is published,
+    names that run or a newer one, or is done while the run's record failed. Run
+    notes are created only when Mem has none for that run id. Queue notes still
+    pending for a ticket the ledger now shows done get a drained mark. `manual`
+    lists needs-manual-screenshot tickets (a "photo added" mark is not replayed)."""
+    ledger = ledger_index(ledger_notes)
+    newest = {}
+    for run in sorted(runs, key=lambda r: str(r.get("run_id") or "")):
+        for rec in run.get("records") or []:
+            if rec.get("ticket"):
+                newest[rec["ticket"].upper()] = rec
+    writes, rows, manual, done_now = [], [], [], {}
+    for key, rec in sorted(newest.items()):
+        have = ledger.get(key) or {}
+        row = {"ticket": rec["ticket"], "run": rec.get("run") or "", "status": rec.get("status") or ""}
+        why = ""
+        if have.get("status") == "published":
+            why = "published in Mem"
+        elif have and (have.get("run") or "") >= (rec.get("run") or "") and have.get("status") in DONE:
+            why = "already recorded" + (" (waiting in the outbox)" if have.get("queued_file") else "")
+        elif rec.get("status") == "failed" and have.get("status") in DONE:
+            why = "the run failed and Mem has a done note"
+        elif have and have.get("status") == rec.get("status") and (have.get("run") or "") == (rec.get("run") or ""):
+            why = "already recorded"
+        if why:
+            rows.append({**row, "action": "skip", "why": why})
+            if have.get("status") in DONE:
+                done_now[key] = have.get("run") or rec.get("run") or ""
+            continue
+        w = ledger_writes([rec], ledger, force=True)
+        writes += w
+        rows.append({**row, "action": w[0]["action"] if w else "skip", "why": ""})
+        if rec.get("status") in DONE:
+            done_now[key] = rec.get("run") or ""
+        if rec.get("status") == MANUAL:
+            manual.append(rec["ticket"])
+    titles = [_line1(n) for n in ledger_notes]
+    for run in runs:
+        rid = str(run.get("run_id") or "")
+        if rid and run.get("date") and not any(t.startswith(RUN_PREFIX) and t.endswith(rid) for t in titles):
+            writes.append(run_note_write(run))
+            rows.append({"ticket": "(run note)", "run": rid, "status": "", "action": "create", "why": ""})
+    for key, rid in sorted(done_now.items()):
+        writes += drain_writes([key], queue_notes, rid or "replay", date)
+    return writes, rows, manual
+
+
 def emit(payload):
     print("---KB_LEDGER_RESULT---")
     print(json.dumps(payload))
+
+
+def _ledger(path):
+    """A ledger dump plus the ledger notes waiting in the local outbox."""
+    return with_outbox(load_dump(path), "ledger")
+
+
+def _queue(path):
+    """A queue dump plus the queue notes waiting in the local outbox."""
+    return with_outbox(load_dump(path), "queue")
 
 
 def _write_json(path, obj):
@@ -617,7 +973,7 @@ def cmd_resolve(a):
 
 
 def cmd_index(a):
-    idx = ledger_index(load_dump(a.ledger_notes))
+    idx = ledger_index(_ledger(a.ledger_notes))
     _write_json(a.out, {k: {"status": v["status"], "title": v["title"],
                             "note_id": v.get("note_id"), "version": v.get("version"),
                             "published_as": v.get("published_as")}
@@ -641,38 +997,39 @@ def cmd_since(a):
 
 
 def cmd_pending(a):
-    ledger = ledger_index(load_dump(a.ledger_notes))
+    ledger = ledger_index(_ledger(a.ledger_notes))
     skip = DONE if not a.retry_partial else tuple(s for s in DONE if s != "partial")
     rel = [t for t, _ in released_tickets(load_dump(a.archive_notes))
            if ledger.get(t.upper(), {}).get("status") not in skip]
     seen = {t.upper() for t in rel}
     queued = []
-    for key, rec in queue_index(load_dump(a.queue_notes)).items():
+    for key, rec in queue_index(_queue(a.queue_notes)).items():
         if rec.get("status") == "pending" and key not in seen \
                 and ledger.get(key, {}).get("status") not in skip:
             seen.add(key)
             queued.append(rec["ticket"])
     print(",".join(rel + queued))
     emit({"ok": True, "action": "pending", "tickets": len(rel) + len(queued),
-          "released": len(rel), "queued": len(queued)})
+          "released": len(rel), "queued": len(queued), "queued_notes": queued_count()})
     return 0
 
 
 def cmd_todo(a):
-    ledger = ledger_index(load_dump(a.ledger_notes))
+    ledger = ledger_index(_ledger(a.ledger_notes))
     skip = () if a.force else (DONE if not a.retry_partial
                                 else tuple(s for s in DONE if s != "partial"))
     ids = [t.strip() for t in a.ids.split(",") if t.strip()]
     keep = [t for t in ids if ledger.get(t.upper(), {}).get("status") not in skip]
     print(",".join(keep))
-    emit({"ok": True, "action": "todo", "tickets": len(keep), "skipped": len(ids) - len(keep)})
+    emit({"ok": True, "action": "todo", "tickets": len(keep), "skipped": len(ids) - len(keep),
+          "queued_notes": queued_count()})
     return 0
 
 
 def cmd_match(a):
     data = json.loads(Path(a.data).read_text())
     catalogue = [r for r in (parse_catalogue_note(n) for n in load_dump(a.catalogue_notes)) if r]
-    ledger = ledger_index(load_dump(a.ledger_notes))
+    ledger = ledger_index(_ledger(a.ledger_notes))
     res = match(data.get("issues") or [], catalogue, ledger)
     _write_json(a.out, res)
     hits = sum(1 for v in res.values() if v)
@@ -683,14 +1040,18 @@ def cmd_match(a):
     return 0
 
 
+def run_note_write(run):
+    return {"action": "create", "collection": "ledger",
+            "title": f"{RUN_PREFIX}{run['date']}{SEP}{run['run_id']}",
+            "content": render_run_note(run), "kind": "run", "ticket": "", "run_id": run["run_id"]}
+
+
 def cmd_writes(a):
     run = json.loads(Path(a.run).read_text())
-    ledger = ledger_index(load_dump(a.ledger_notes))
+    ledger = ledger_index(_ledger(a.ledger_notes))
     writes = ledger_writes(run.get("records") or [], ledger, force=a.force,
                            retry_partial=getattr(a, "retry_partial", False))
-    writes.append({"action": "create", "collection": "ledger",
-                   "title": f"{RUN_PREFIX}{run['date']}{SEP}{run['run_id']}",
-                   "content": render_run_note(run)})
+    writes.append(run_note_write(run))
     _write_json(a.out, writes)
     n_c = sum(1 for w in writes if w["action"] == "create")
     print(f"ledger writes: {n_c} create · {len(writes) - n_c} update")
@@ -702,20 +1063,29 @@ def cmd_shot_added(a):
     if not (a.by or "").strip():
         emit({"ok": False, "action": "shot-added", "error": "--by is required: who added the screenshot"})
         return 1
-    ledger = ledger_index(load_dump(a.ledger_notes))
+    ledger = ledger_index(_ledger(a.ledger_notes))
     date = a.date or _dt.date.today().isoformat()
-    writes, refused = [], []
+    writes, refused, queued = [], [], []
     for t in [x.strip() for x in a.ticket.split(",") if x.strip()]:
         w, why = shot_added_write(t, ledger, a.by.strip(), date)
-        if w:
-            writes.append(w)
-        else:
+        if not w:
             refused.append(why)
+        elif w.get("queued_file"):
+            # the note itself is still waiting in the outbox: edit it there, in place
+            e = write_entry(w, "photo added to a queued note")
+            e["kind"] = "ticket" if not e["note_id"] else (ledger[t.upper()].get("queued_kind") or "shot_added")
+            RA.outbox_put(e)
+            queued.append(w["ticket"])
+        else:
+            writes.append(w)
     _write_json(a.out, writes)
     for why in refused:
         print("not changed: " + why)
-    print(f"shot-added: {len(writes)} ledger update(s)")
-    emit({"ok": not refused, "action": "shot-added", "update": len(writes), "refused": refused})
+    for t in queued:
+        print(f"{t}: its ledger note is waiting in the outbox; marked there, uploaded by the next run")
+    print(f"shot-added: {len(writes)} ledger update(s)" + (f" · {len(queued)} in the outbox" if queued else ""))
+    emit({"ok": not refused, "action": "shot-added", "update": len(writes),
+          "queued": queued, "refused": refused})
     return 0 if not refused else 1
 
 
@@ -761,12 +1131,13 @@ def cmd_enqueue(a):
     issues = data.get("issues") or []
     sums = RA.parse_summaries(Path(a.summaries).read_text()) \
         if a.summaries and Path(a.summaries).exists() else []
-    queue = queue_index(load_dump(a.queue_notes))
-    ledger = ledger_index(load_dump(a.ledger_notes))
+    queue = queue_index(_queue(a.queue_notes))
+    ledger = ledger_index(_ledger(a.ledger_notes))
     recs, ids = enqueue_records(issues, sums, ledger,
                                 queue, a.source, date, a.ts, _dt.date.today().isoformat())
     _write_json(a.out, [{"action": "create", "collection": "queue",
-                         "title": queue_title(r), "content": render_queue_note(r)} for r in recs])
+                         "title": queue_title(r), "content": render_queue_note(r),
+                         "kind": "enqueue", "ticket": r["ticket"], "run_id": ""} for r in recs])
     print(",".join(ids))
     if a.ids:
         rows = enqueue_report([t.strip() for t in a.ids.split(",") if t.strip()],
@@ -788,19 +1159,138 @@ def cmd_drain(a):
         emit({"ok": False, "action": "drain", "error": str(e)})
         return 1
     ids = [t.strip() for t in a.tickets.split(",") if t.strip()]
-    writes = drain_writes(ids, load_dump(a.queue_notes), a.run_id, date)
+    notes = _queue(a.queue_notes)
+    writes = drain_writes(ids, notes, a.run_id, date)
+    # a queue add still waiting in the outbox for a ticket now drafted is no longer needed
+    want = {t.upper() for t in ids}
+    unqueued = 0
+    for n in notes:
+        rec = parse_queue_note(n)
+        if rec and rec.get("queued_file") and not rec.get("note_id") \
+                and rec["ticket"].upper() in want and rec.get("status") == "pending":
+            unqueued += len(RA.outbox_clear("kb_queue", f"ticket:{rec['ticket'].upper()}"))
     _write_json(a.out, writes)
-    print(f"drain: {len(writes)} queue notes drained · {len(ids)} tickets asked")
-    emit({"ok": True, "action": "drain", "drained": len(writes), "tickets": len(ids)})
+    print(f"drain: {len(writes)} queue notes drained · {len(ids)} tickets asked"
+          + (f" · {unqueued} queued add(s) dropped" if unqueued else ""))
+    emit({"ok": True, "action": "drain", "drained": len(writes), "tickets": len(ids),
+          "unqueued": unqueued})
     return 0
 
 
 def cmd_queue_summaries(a):
     ids = [t for t in (a.tickets or "").split(",") if t.strip()] or None
-    text, n = queue_summaries_text(queue_index(load_dump(a.queue_notes)), ids)
+    text, n = queue_summaries_text(queue_index(_queue(a.queue_notes)), ids)
     Path(a.out).write_text(text)
     print(f"queue-summaries: {n} pending tickets with a client summary block")
     emit({"ok": True, "action": "queue-summaries", "tickets": n})
+    return 0
+
+
+def _indexes(text, n):
+    if (text or "").strip().lower() == "all":
+        return "all"
+    out = []
+    for x in (text or "").split(","):
+        if x.strip():
+            i = int(x)
+            if not 0 <= i < n:
+                raise ValueError(f"no write {i} in a file of {n}")
+            out.append(i)
+    return out
+
+
+def cmd_outbox_settle(a):
+    writes = json.loads(Path(a.writes_file).read_text())
+    if not isinstance(writes, list):
+        raise ValueError("not a KB writes file (want a JSON list)")
+    try:
+        failed = _indexes(a.failed, len(writes))
+    except ValueError as e:
+        emit({"ok": False, "action": "outbox-settle", "error": str(e)})
+        return 1
+    queued, cleared, refused = settle_writes(writes, failed, a.reason)
+    for i, why in refused:
+        print(f"write {i} not queued: {why}")
+    if queued:
+        print(f"KB: {len(queued)} note(s) saved to the outbox at {RA.outbox_dir()}; "
+              f"the next run uploads them.")
+    emit({"ok": not refused, "action": "outbox-settle", "queued": len(queued),
+          "cleared": cleared, "refused": [i for i, _ in refused], "path": str(RA.outbox_dir())})
+    return 0 if not refused else 1
+
+
+def cmd_outbox_plan(a):
+    entries = [e for e in RA.outbox_entries() if e["collection_key"] in RA.OUTBOX_KB_KEYS]
+    stuck = [e for e in entries if RA.outbox_stuck(e)]
+    live = [e for e in entries if not RA.outbox_stuck(e)]
+    held = live[a.kb_cap:] if a.kb_cap is not None else []
+    live = live[:a.kb_cap] if a.kb_cap is not None else live
+    steps = outbox_plan(live, load_dump(a.ledger_list) if a.ledger_list else None,
+                        load_dump(a.queue_list) if a.queue_list else None)
+    out = []
+    for st in steps:
+        if st["step"] == "drop":
+            if not a.dry_run:
+                RA.outbox_done([st["file"]])
+            print(f"Outbox: dropped {st['kind']} for {st['ticket'] or st['run_id']} ({st['why']}).")
+        elif st["step"] == "create":
+            st = {**st, **(_entry_create(st["file"]) if not a.dry_run else {})}
+        out.append(st)
+    for e in stuck:
+        print(f"Outbox: stuck after {e.get('attempts')} tries: {e['title']} "
+              f"({e.get('last_error') or 'no error text'}). Paste it by hand, then "
+              f"`release_archive.py outbox done {e['file']}`.")
+    if a.out:
+        _write_json(a.out, {"steps": out, "stuck": stuck, "held": [e["file"] for e in held]})
+    n = {k: sum(1 for st in out if st["step"] == k) for k in ("create", "fetch", "drop", "wait")}
+    print(f"outbox plan: {n['create']} to create · {n['fetch']} to read then update · "
+          f"{n['drop']} dropped · {n['wait'] + len(held)} waiting · {len(stuck)} stuck")
+    emit({"ok": True, "action": "outbox-plan", **n, "held": len(held), "stuck": len(stuck),
+          "path": str(RA.outbox_dir())})
+    return 0
+
+
+def cmd_outbox_merge(a):
+    entry = json.loads(Path(a.entry).read_text())
+    note = _note_of(json.loads(Path(a.note).read_text()))
+    st = outbox_merge(entry, note)
+    if st["step"] == "create":
+        st = _entry_create(a.entry)
+    elif st["step"] == "drop":
+        RA.outbox_done([a.entry])
+        print(f"Outbox: dropped {entry.get('kind')} for {entry.get('ticket') or entry.get('run_id')} "
+              f"({st['why']}).")
+    st = {**st, "file": a.entry, "collection_key": entry["collection_key"]}
+    if a.out:
+        _write_json(a.out, st)
+    else:
+        print(json.dumps(st, indent=1, ensure_ascii=False))
+    emit({"ok": True, "action": "outbox-merge", "step": st["step"], "why": st.get("why", "")})
+    return 0
+
+
+def cmd_replay(a):
+    files = _run_files(a.runs)
+    missing = [r for r in a.runs if not (Path(r).is_file() or (Path(r) / "run.json").is_file())]
+    runs = [json.loads(f.read_text()) for f in files]
+    date = a.date or _dt.date.today().isoformat()
+    writes, rows, manual = replay(runs, _ledger(a.ledger_notes), _queue(a.queue_notes), date)
+    _write_json(a.out, writes)
+    print("| Ticket | Run | Status | Action | Why |")
+    print("|---|---|---|---|---|")
+    for r in rows:
+        print(f"| {r['ticket']} | {r['run']} | {r['status'] or NONE} | {r['action']} | {r['why'] or NONE} |")
+    for m in missing:
+        print(f"no run.json at {m}")
+    if manual:
+        print("needs-manual-screenshot (run `shot-added` again if the picture was added): "
+              + ", ".join(manual))
+    n_c = sum(1 for w in writes if w["action"] == "create")
+    print(f"replay: {len(runs)} run(s) · {n_c} create · {len(writes) - n_c} update · "
+          f"{sum(1 for r in rows if r['action'] == 'skip')} skipped")
+    emit({"ok": True, "action": "replay", "runs": len(runs), "create": n_c,
+          "update": len(writes) - n_c, "skipped": sum(1 for r in rows if r["action"] == "skip"),
+          "manual": manual, "missing": missing})
     return 0
 
 
@@ -848,14 +1338,31 @@ def main(argv=None):
     s.add_argument("--date", required=True); s.add_argument("--out", required=True)
     s = sub.add_parser("queue-summaries"); s.add_argument("--queue-notes", required=True)
     s.add_argument("--tickets"); s.add_argument("--out", required=True)
+    s = sub.add_parser("outbox-settle"); s.add_argument("--writes-file", required=True)
+    s.add_argument("--failed", default="",
+                   help="indexes (from 0) of the writes Mem did not take, or `all`; every "
+                        "other write went through and its old outbox entry is cleared")
+    s.add_argument("--reason", default="")
+    s = sub.add_parser("outbox-plan"); s.add_argument("--ledger-list"); s.add_argument("--queue-list")
+    s.add_argument("--kb-cap", type=int, help="a release run: plan at most this many entries")
+    s.add_argument("--dry-run", action="store_true"); s.add_argument("--out")
+    s = sub.add_parser("outbox-merge"); s.add_argument("--entry", required=True)
+    s.add_argument("--note", required=True, help="the saved get_note response")
+    s.add_argument("--out")
+    s = sub.add_parser("replay"); s.add_argument("runs", nargs="+",
+                                                 help="run folders or run.json files")
+    s.add_argument("--ledger-notes", required=True); s.add_argument("--queue-notes")
+    s.add_argument("--date"); s.add_argument("--out", required=True)
     a = ap.parse_args(argv)
     try:
         return {"resolve": cmd_resolve, "index": cmd_index, "since": cmd_since,
                 "pending": cmd_pending, "todo": cmd_todo, "match": cmd_match, "writes": cmd_writes,
                 "seed-legacy": cmd_seed_legacy, "shot-added": cmd_shot_added,
                 "seed-catalogue": cmd_seed_catalogue, "enqueue": cmd_enqueue,
-                "drain": cmd_drain, "queue-summaries": cmd_queue_summaries}[a.cmd](a)
-    except (OSError, json.JSONDecodeError) as e:
+                "drain": cmd_drain, "queue-summaries": cmd_queue_summaries,
+                "outbox-settle": cmd_outbox_settle, "outbox-plan": cmd_outbox_plan,
+                "outbox-merge": cmd_outbox_merge, "replay": cmd_replay}[a.cmd](a)
+    except (OSError, ValueError) as e:            # JSONDecodeError is a ValueError
         emit({"ok": False, "action": a.cmd, "error": str(e)})
         return 1
 

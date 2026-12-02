@@ -495,3 +495,169 @@ class RouteCutsTest(HomeCase):
         ra.outbox_add("pod_log", _log("ORC-1")["content"])
         _, res = self._route(DATA, SUMMARIES, "--no-map")
         self.assertEqual((res["status"], res["pending_logs"]), ("needs_map", 1))
+
+
+# --------------------------------------------------------------------------- #
+# Part B (after 0.27.1): /release-note-setup pod reported a collection missing and
+# never created it, because resolve hid keys marked absent.
+class RecheckTest(HomeCase):
+
+    MAP_ONLY = {"collections": [{"id": "MAP", "title": "Release Notes Pod Map"}]}
+
+    def test_the_reported_sequence(self):
+        dump = self.write("cols.json", self.MAP_ONLY)
+        first = mi.resolve(self.home, ["pod_map", "pod_log"], str(dump), str(self.env))   # a release run
+        self.assertEqual([m["key"] for m in first["create"]], ["pod_log"])
+        need = mi.need(self.home, ["pod_map", "pod_log"], str(self.env), recheck=True)    # setup
+        self.assertEqual([m["key"] for m in need["missing"]], ["pod_log"])
+        again = mi.resolve(self.home, ["pod_log"], str(dump), str(self.env))              # setup's resolve
+        self.assertEqual([m["key"] for m in again["create"]], ["pod_log"])                # was [] in 0.27.1
+
+    def test_absent_key_that_now_exists_is_saved_and_unmarked(self):
+        mi.mark_absent(self.home, ["pod_log"])
+        dump = self.write("cols.json", {"collections": [{"id": "LOG", "title": "Pod Notify Log"}]})
+        out = mi.resolve(self.home, ["pod_log"], str(dump), str(self.env))
+        self.assertEqual(out["saved"], {"pod_log": "LOG"})
+        self.assertEqual(mi.need(self.home, ["pod_log"], str(self.env))["absent"], [])
+
+    def test_missing_or_empty_file_is_an_error_and_marks_nothing(self):
+        for path in (self.home / "nope.json", self.write("empty.json", "")):
+            with self.assertRaises(ValueError):
+                mi.resolve(self.home, ["pod_log", "release_archive"], str(path), str(self.env))
+        self.assertEqual(mi.absent_keys(self.home), set())
+        code, out, _ = _quiet(mi.main, ["--env-path", str(self.env), "resolve", "pod_log",
+                                        "--collections", str(self.home / "nope.json")])
+        self.assertEqual(code, 1)
+        self.assertIn('"ok": false', out)
+
+    def test_an_empty_account_is_not_an_error(self):
+        dump = self.write("cols.json", {"collections": []})
+        out = mi.resolve(self.home, ["pod_log"], str(dump), str(self.env))
+        self.assertEqual([m["key"] for m in out["create"]], ["pod_log"])
+
+    def test_partial_walk_saves_but_creates_and_marks_nothing(self):
+        dump = self.write("cols.json", self.MAP_ONLY)
+        out = mi.resolve(self.home, ["pod_map", "pod_log", "release_archive"], str(dump),
+                         str(self.env), partial=True)
+        self.assertEqual(out["saved"], {"pod_map": "MAP"})
+        self.assertEqual((out["create"], out["partial"]), ([], True))
+        self.assertEqual(sorted(out["not_found"]), ["pod_log", "release_archive"])
+        self.assertEqual(mi.absent_keys(self.home), set())
+
+    def test_only_pod_collections_are_ever_marked_absent(self):
+        dump = self.write("cols.json", {"collections": []})
+        out = mi.resolve(self.home, ["release_archive", "dev_directory", "pr_overrides",
+                                     "kb_ledger", "pod_map", "pod_log"], str(dump), str(self.env))
+        self.assertEqual(len(out["create"]), 6)
+        self.assertEqual(mi.absent_keys(self.home), {"pod_map", "pod_log"})
+        need = mi.need(self.home, ["release_archive", "pod_log"], str(self.env))
+        self.assertEqual(([m["key"] for m in need["missing"]], need["absent"]),
+                         (["release_archive"], ["pod_log"]))
+
+    def test_forget_clears_the_mark(self):
+        mi.mark_absent(self.home, ["pod_log"])
+        code, _, _ = _quiet(mi.main, ["--env-path", str(self.env), "forget", "pod_log"])
+        self.assertEqual(code, 0)
+        self.assertEqual([m["key"] for m in mi.need(self.home, ["pod_log"], str(self.env))["missing"]],
+                         ["pod_log"])
+
+
+# --------------------------------------------------------------------------- #
+# Part A: the outbox holds KB ledger / queue writes, keyed by ticket or run id.
+def _kb(kind="ticket", ticket="M1-1", content="KB: M1-1 · First title\n\n**Ticket:** M1-1\n", **kw):
+    return {"collection_key": kw.pop("key", "kb_ledger"), "kind": kind, "ticket": ticket,
+            "content": content, **kw}
+
+
+class KbOutboxTest(HomeCase):
+
+    def test_old_four_field_file_is_a_plain_create(self):
+        p = ra.outbox_add("release_archive", NOTE)
+        rec = json.loads(Path(p).read_text())
+        self.assertEqual(sorted(rec), ["collection_key", "content", "created_at", "reason"])
+        e = ra.outbox_entries()[0]
+        self.assertNotIn("kind", e)
+        self.assertFalse(ra.outbox_stuck(e))
+
+    def test_one_file_per_ticket_even_when_the_title_changes(self):
+        a = ra.outbox_put(_kb())
+        first = json.loads(Path(a).read_text())
+        b = ra.outbox_put(_kb(content="KB: M1-1 · A different title\n\n**Ticket:** M1-1\n"))
+        entries = ra.outbox_entries()
+        self.assertEqual(len(entries), 1)
+        self.assertIn("A different title", entries[0]["content"])
+        self.assertEqual(entries[0]["create_id"], first["create_id"])       # the fixed id survives
+        self.assertTrue(Path(b).exists())
+
+    def test_keys_ticket_run_and_collection_apart(self):
+        ra.outbox_put(_kb())
+        ra.outbox_put(_kb(ticket="M1-2", content="KB: M1-2\n"))
+        ra.outbox_put(_kb(kind="run", ticket="", run_id="kb-20261201-1919", content="KB run: x\n"))
+        ra.outbox_put(_kb(kind="enqueue", key="kb_queue", content="KB queue: M1-1\n"))
+        self.assertEqual(len(ra.outbox_entries()), 4)
+
+    def test_an_update_has_no_create_id(self):
+        ra.outbox_put(_kb(note_id="n9", base_updated_at="2026-12-01T10:00:00+00:00"))
+        e = ra.outbox_entries()[0]
+        self.assertEqual((e["note_id"], e["create_id"]), ("n9", ""))
+
+    def test_bad_entries_refused(self):
+        for bad in (_kb(key="release_archive"), _kb(kind="nope"), _kb(ticket=""),
+                    _kb(kind="run", ticket=""), _kb(content=" ")):
+            with self.assertRaises(ValueError):
+                ra.outbox_put(bad)
+        with self.assertRaises(ValueError):
+            ra.outbox_add("kb_ledger", "KB: M1-1\n")           # KB notes never go in by content
+
+    def test_clear_removes_the_entry(self):
+        ra.outbox_put(_kb())
+        self.assertEqual(len(ra.outbox_clear("kb_ledger", "ticket:M1-1")), 1)
+        self.assertEqual(ra.outbox_entries(), [])
+        self.assertEqual(ra.outbox_clear("kb_ledger", "ticket:M1-1"), [])
+
+    def test_three_failures_make_it_stuck_and_never_ready(self):
+        p = ra.outbox_put(_kb())
+        self.assertEqual(ra.outbox_fail(str(p), "boom"), (1, False))
+        ra.outbox_fail(str(p), "boom")
+        self.assertEqual(ra.outbox_fail(str(p), "validation error"), (3, True))
+        e = ra.outbox_entries()[0]
+        self.assertTrue(ra.outbox_stuck(e))
+        self.assertEqual(ra.outbox_split([e], "kb_ledger"), ([], []))
+        argv = ["release_archive.py", "outbox", "list"]
+        with mock.patch.object(sys, "argv", argv):
+            _, out, _ = _quiet(ra.main)
+        body = json.loads(out.split("---")[0])
+        self.assertEqual((len(body["entries"]), len(body["stuck"])), (0, 1))
+        self.assertTrue(body["path"].endswith("outbox"))
+
+    def test_release_cap_holds_back_kb_entries_only(self):
+        ra.outbox_add("release_archive", NOTE)
+        for n in range(1, 8):
+            ra.outbox_put(_kb(ticket=f"M1-{n}", content=f"KB: M1-{n}\n"))
+        ready, waiting = ra.outbox_split(ra.outbox_entries(), "release_archive,kb_ledger", kb_cap=5)
+        self.assertEqual([e["collection_key"] for e in ready].count("kb_ledger"), 5)
+        self.assertEqual(ready[0]["collection_key"], "release_archive")
+        self.assertEqual(len(waiting), 2)
+
+    def test_a_kb_writes_list_is_refused_by_the_plain_add(self):
+        f = self.write("w.json", [{"action": "create", "collection": "ledger", "content": "KB: M1-1\n"}])
+        argv = ["release_archive.py", "outbox", "add", "--writes-file", str(f)]
+        with mock.patch.object(sys, "argv", argv):
+            code, out, err = _quiet(ra.main)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(ra.outbox_entries(), [])
+
+    def test_plain_list_never_offers_kb_entries_for_a_blind_create(self):
+        ra.outbox_add("release_archive", NOTE)
+        ra.outbox_put(_kb())
+        argv = ["release_archive.py", "outbox", "list", "--ready-keys", "release_archive,kb_ledger"]
+        with mock.patch.object(sys, "argv", argv):
+            _, out, _ = _quiet(ra.main)
+        body = json.loads(out.split("---")[0])
+        self.assertEqual([e["collection_key"] for e in body["entries"]], ["release_archive"])
+        self.assertEqual([e["collection_key"] for e in body["kb"]], ["kb_ledger"])
+        self.assertEqual(body["keys"], ["kb_ledger", "release_archive"])
+
+    def test_pod_logs_ignore_kb_entries(self):
+        ra.outbox_put(_kb())
+        self.assertEqual(pm.pending_log_notes(), [])

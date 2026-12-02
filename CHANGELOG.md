@@ -5,6 +5,28 @@ All notable changes to `medtrics-release-notes` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.27.2] - 2026-12-02
+
+A `pending` dry run on 2026-12-01 listed 18 tickets whose articles were already published: their "article done" notes never reached the KB ledger in Mem, and nothing kept them. Plan, decisions and the review that reshaped them: `docs/plans/KB-LEDGER-OUTBOX-PLAN.md`.
+
+### Fixed
+- **Ledger and queue updates carried no version.** Mem's `list_notes` returns no `version`, so every update `kb_ledger.py` built from a dump had `version: null`, and `update_note` needs a whole number. An update now reads the note first (`get_note`) and uses its version (`mem-calls` rule 1c, also applied to the developer directory, PR overrides and the pod map's client ids). Dumps keep `id`, `updated_at` and `content`; writes carry `base_updated_at`, so an edit made during the run is seen and skipped.
+- **`/release-note-setup pod` reported a collection missing and never created it.** After a release run marked `pod_log` absent, setup's `need --recheck` listed it missing but `mem_ids.py resolve` hid it again, so it never came back under `create`. `resolve` now always looks for the keys it is given.
+- **A failed collection walk could lead to duplicate collections.** `resolve` refuses a missing or empty collections file (it used to list every key under `create`). After a walk that was cut short, `resolve --partial` saves the ids it finds, creates nothing and marks nothing absent.
+- **Absent marks on collections a run creates itself.** Only `pod_map` and `pod_log` are ever marked absent now. A mark on the archive, developer directory or PR overrides hid a refused `create_collection` for a week. `forget` clears a mark too.
+- **A refused Mem read no longer looks like an empty ledger.** `/kb-articles` waits 30s and 90s, then stops with nothing drafted. An empty dump for a failed read would have drafted every ticket again.
+
+### Added
+- **KB ledger and queue notes wait in the outbox.** A write Mem does not take at Step 9, `shot-added`, `--kb-queue`, `replay` or `/release-slack --kb` is saved by `kb_ledger.py outbox-settle --writes-file <file> --failed <indexes>`: only the writes that failed, one file per ticket (or run id), never keyed by title. A rate limit gets one 30s / 90s wait cycle per run; any other error one retry. A queued new note has a fixed id, so a note that saved but returned an error is never made twice.
+- **A queued note counts as written on that machine.** `kb_ledger.py` adds the outbox's ledger and queue notes to the dumps it reads, so `pending`, `todo`, `index`, `match`, `writes`, `shot-added`, `drain` and `enqueue` all agree. A queued `failed` note leaves its ticket not done. `shot-added` on a note that is still queued marks it there.
+- **Uploads are reconciled against Mem first** (`mem-calls` rule 2b). `kb_ledger.py outbox-plan` decides each queued note from a title list of the collection (create, read then update, drop, wait); `outbox-merge` decides an update against the note `get_note` returns. A note that changed in Mem while the update waited keeps its newer content and only the queued change is re-applied (the "photo added" mark, the drained mark, a done note over a failed one). `Published as` is always kept and a published note is never replaced. `/kb-articles` uploads after its dumps; `/release-slack`, `/oracle-release` and `/pod-notify` upload at most five KB notes per run.
+- **Stuck notes.** A note that fails three uploads for a reason other than a rate limit is no longer tried, stops counting as written, and is printed on every run for a manual paste (`release_archive.py outbox fail`).
+- **`/kb-articles replay <run ids or folders>`** rebuilds the ledger notes of finished runs from their `run.json` (newest run per ticket), plus missing run notes and drained marks, after a yes. This is the repair for the 18 tickets.
+- `release_archive.py outbox clear` and the outbox path in every "still waiting" line; `/release-note-setup` reports what is waiting.
+
+### Changed
+- `release_archive.py outbox list` returns KB notes under `kb`, never under `entries`: the plain upload (a blind `create_note`) is only for release-archive and pod-log notes.
+
 ## [0.27.1] - 2026-12-02
 
 From run kb-20261201-1919 (0.27.0, three tickets, text check on).

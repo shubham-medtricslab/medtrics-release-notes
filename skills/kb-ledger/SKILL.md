@@ -14,7 +14,7 @@ Mem calls listed here.
 ## Is Mem connected? (Step 0 — hard stop)
 
 Mem is connected when the Mem MCP tools (`list_collections`, `create_collection`,
-`list_notes`, `create_note`, `update_note`) are available in the session. If they
+`list_notes`, `get_note`, `create_note`, `update_note`) are available in the session. If they
 are not, print `Mem MCP not connected — /kb-articles keeps its ledger in Mem and
 will not run without it. Connect the Mem connector and re-run.` and stop before
 any Optimus or GitLab call. `dry-run` needs Mem too (it reads the ledger to show
@@ -39,7 +39,7 @@ always by the resolved UUID.
 
 Before selection, `list_notes({collection_id, include_note_content: true, limit: 100})`
 each collection, following `next_page` to the end, and save the merged
-`{"notes": [{id, version, content}, …]}` verbatim:
+`{"notes": [{id, updated_at, content}, …]}` verbatim:
 
 | Dump | Path |
 |---|---|
@@ -49,7 +49,21 @@ each collection, following `next_page` to the end, and save the merged
 | Release archive (only for `since` / `pending`) | `<folder>/.kb-runs/<run>/archive_notes.json` — the `release-archive` collection |
 
 A collection that does not exist yet is an empty dump (write `{"notes": []}`).
-Keep `id`, `version` and `content` — the scripts need all three.
+Keep `id`, `updated_at` and `content` — the scripts need all three. `list_notes`
+returns no `version`; an update gets it from `get_note` (see Writing).
+
+**A refused read is not an empty collection.** If Mem refuses a dump read (a rate
+limit), wait and retry (`mem_ids.py wait 30`, then `wait 90`, `mem-calls` rule 4).
+Still refused → stop the run with `KB: Mem is rate-limiting; nothing was drafted.
+Try again later.` Writing `{"notes": []}` for a read that failed would make every
+ticket look undrafted.
+
+**Notes waiting in the outbox count.** `kb_ledger.py` adds the ledger and queue
+notes in the local outbox (`.medtrics-release-notes/outbox/`) to these dumps by
+itself, so a write Mem refused earlier still counts on this machine: its ticket
+is not listed by `pending` or `todo`, and is not drafted again. `pending` and
+`todo` report `queued_notes`; when it is not 0, say `KB: <n> note(s) are waiting
+in the outbox and count as written.`
 
 ## Statuses
 
@@ -57,6 +71,7 @@ Keep `id`, `version` and `content` — the scripts need all three.
 |---|---|---|
 | `drafted` | A draft with every screenshot it asked for | yes |
 | `partial` | A draft with one or more screenshots missing | yes — `--retry-partial` re-drafts it (e.g. after demo data is added) |
+| `needs-manual-screenshot` | Every picture the capture can take is there; the rest are added by hand (`shot-added` then marks it `drafted`) | yes, and `--retry-partial` does not bring it back |
 | `failed` | The gates refused it after two retries | no — retried next run |
 | `published` | A person set `Published as` to the Intercom id | yes |
 | `legacy-draft` | Drafted by the hand-run pipeline (Oct 2026) | yes |
@@ -69,15 +84,78 @@ Keep `id`, `version` and `content` — the scripts need all three.
 After packaging, `kb_ledger.py writes --run <folder>/.kb-runs/<run>/run.json --ledger-notes …`
 emits a list of writes. Perform each in order:
 
-- `create` → `create_note({content, collection_ids: [<ledger uuid>]})`
-- `update` → `update_note({note_id, content, version})` with the version verbatim.
-  A version conflict means someone edited the note during the run: skip it and
-  say so.
+- `create` → `create_note({content, collection_ids: [<ledger uuid>]})`, then the
+  landed check (`mem-calls` rule 1b: `mem_ids.py landed kb_ledger --response <file>`).
+- `update` → **read the note first**: `get_note({note_id})`. `list_notes` gives no
+  version, so this is the only way to get one.
+  - Its `updated_at` is later than the write's `base_updated_at` → someone edited
+    the note during the run: skip it and say so.
+  - It has `trashed_at` → a ledger note is written as a new note (`create_note`
+    with the same content); a queue note is skipped and named.
+  - Otherwise `update_note({note_id, content, version: <get_note's version>})`.
 
-The last write is always the run note. A failed write is retried once; if it
-fails again, print the note body in a fenced block for a manual paste and carry
-on. The articles are already in the outputs folder — a ledger failure never
-deletes or re-renders them, but the next run will draft that ticket again.
+The last write is always the run note. The same rules cover every ledger and
+queue writes file: `ledger_writes.json`, `shot_added.json`, `queue_drain.json`,
+`queue_writes.json`.
+
+**When a write does not go through** (`mem-calls` rule 4):
+
+- A rate limit → one wait cycle for the whole run (`mem_ids.py wait 30`, retry;
+  `wait 90`, retry). Still refused → stop trying: that write and every later
+  write of the run count as failed.
+- Any other error → one immediate retry.
+- Then, once per writes file, with the indexes (from 0) of the writes that did
+  not go through:
+
+  ```bash
+  $KB_PY $K/kb_ledger.py outbox-settle --writes-file <file> --failed <i,j,…> --reason "<why>"
+  ```
+
+  Run it even when every write went through (`--failed ""`): it clears the old
+  outbox entry of each ticket that was just written, so a stale queued note can
+  never upload later. Use `--failed all` when none was tried.
+- It prints `KB: <N> note(s) saved to the outbox at <path>; the next run uploads
+  them.` Print a note's body in chat **only** if `outbox-settle` itself fails.
+
+A queued note counts as written on this machine and is uploaded at the start of
+the next `/kb-articles`, `/release-slack`, `/oracle-release` or `/pod-notify`
+(`mem-calls` rule 2b). The articles are already in the outputs folder; a ledger
+failure never deletes or re-renders them.
+
+## Uploading the outbox (Step 0)
+
+After the ledger and queue dumps are read, and before selection:
+
+```bash
+$KB_PY $K/kb_ledger.py outbox-plan --ledger-list $RUN/ledger_notes.json \
+    --queue-list $RUN/queue_notes.json --out $RUN/outbox_plan.json
+```
+
+Pass the dumps themselves as the lists (no extra Mem call), and only the ones
+this mode read. Then follow `mem-calls` rule 2b for each step. After the upload,
+**read the ledger and queue dumps again only if something was written**, so the
+run's dumps hold the new notes with their ids. In `dry-run`, add `--dry-run` and
+write nothing: the queued notes still count.
+
+## Replay: notes a run never saved
+
+`/kb-articles replay <run ids or folders>` rebuilds the ledger notes of finished
+runs from their `run.json`:
+
+```bash
+$KB_PY $K/kb_ledger.py replay <folder>/.kb-runs/<run> [<more>] \
+    --ledger-notes $RUN/ledger_notes.json --queue-notes $RUN/queue_notes.json \
+    --out $RUN/replay_writes.json
+```
+
+It prints one row per ticket (write, or skip and why). A ticket in several runs
+uses the newest run. It skips a ticket whose Mem note is published, already
+names that run or a newer one, or is done while the run's record failed. It adds
+a run note only when Mem has none for that run, and a drained mark for queue
+notes still pending. Tickets that are `needs-manual-screenshot` are listed: a
+"photo added" mark is not replayed, so run `shot-added` again if the picture was
+added. Show the table, ask **"Write these <N> notes to the KB ledger?"**, and on
+yes perform `replay_writes.json` by the Writing rules above.
 
 A person fills `Published as:` by hand once the article is live in Intercom
 (and may set `Status: published`). The scripts preserve `Published as` on update.

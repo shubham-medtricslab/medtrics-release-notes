@@ -41,8 +41,9 @@ section with its steps and its line for the final table.
 ```
 
 plus the Mem collection tools (`list_collections`, `create_collection`,
-`create_note`, and `add_note_to_collection` for a note that landed outside its
-collection, `mem-calls` rule 1b).
+`create_note`, `get_note` and `update_note` for the pod part's client ids, and
+`add_note_to_collection` for a note that landed outside its collection,
+`mem-calls` rule 1b).
 
 ## Start
 
@@ -67,7 +68,7 @@ When the Mem tools are available, follow the `mem-calls` skill's rule 1 for **ev
 python3 ${CLAUDE_PLUGIN_ROOT}/scripts/release/mem_ids.py need --recheck release_archive pod_map pod_log dev_directory pr_overrides kb_ledger kb_queue kb_catalogue kb_demo
 ```
 
-If anything is missing, walk `list_collections` **once** (limit 100, following `next_page`), save `{"collections": [...]}` to `/tmp/mem_collections.json`, and run `mem_ids.py resolve <the missing keys> --collections /tmp/mem_collections.json`. That saves every id it finds. The parts below create only the collections they own, from its `create` list, and save each new id with `mem_ids.py save <key> <id>`. With `--force`, run `mem_ids.py forget` for each key first, so every id is found again.
+If anything is missing, walk `list_collections` **once** (limit 100, following `next_page`), save `{"collections": [...]}` to `/tmp/mem_collections.json`, and run `mem_ids.py resolve <the missing keys> --collections /tmp/mem_collections.json`. That saves every id it finds. `resolve` always looks for the keys it is given, even one a release run marked absent earlier, so a collection that is really missing comes back under `create`. If a page of the walk was refused, pass `--partial` and create nothing in this run: the missing collection may be on the page you did not get. The parts below create only the collections they own, from its `create` list, and save each new id with `mem_ids.py save <key> <id>`. With `--force`, run `mem_ids.py forget` for each key first, so every id is found again.
 
 `K=${CLAUDE_PLUGIN_ROOT}/scripts/kb`. Work from the folder you were started in.
 
@@ -177,7 +178,8 @@ notes — nothing in Optimus, Mem or Slack says which clients belong to which po
    `null`. Save `{name: id-or-null}` to `/tmp/pod_notify/resolved.json`, run
    `python3 $P/pod_map.py fill-ids --notes /tmp/pod_notify/notes.json --resolved
    /tmp/pod_notify/resolved.json --out /tmp/pod_notify/fill_writes.json`, and
-   perform each `update_note({note_id, content, version})`. List `unresolved`
+   perform each `update_note({note_id, content, version})`, reading the version
+   with `get_note` first when the write has none (`mem-calls` rule 1c). List `unresolved`
    names: they are probably misspelled, and only a matching ticket client will
    reach that pod. No Optimus MCP → skip; names still match by name.
 6. **Channels** — for each entry in `channels`:
@@ -221,6 +223,8 @@ One table, one row per part run, then one row per step that needs the user:
 |---|---|---|
 | kb | ready / ready, with gaps / to do / failed | e.g. "connect Claude in Chrome", "add GITLAB_TOKEN to .env", "no PDF: LibreOffice missing" |
 | pod | ready / ready, with gaps / to do / failed | e.g. "write the pod notes", "invite the bot to #impact-pod_meg", "check the spelling of 2 client names", "3 old log notes not moved yet" |
+
+Then the outbox: run `python3 ${CLAUDE_PLUGIN_ROOT}/scripts/release/release_archive.py outbox list`. When it holds anything, add one line: `Outbox: <N> note(s) waiting at <path> (<S> stuck); the next release or KB run uploads them.` Setup itself uploads nothing.
 
 Then **what's next**, in two or three lines: run `/kb-articles M1-1520` (a ticket
 id) or `/kb-articles M1-1520 dry-run` first; the first run after setup is the one that

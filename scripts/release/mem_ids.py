@@ -32,11 +32,17 @@ calls Mem: it reads the config and the saved dump, and prints what to do.
                     or null (the response names no collections; nothing to check).
   wait <seconds>    Sleep before retrying a refused Mem call (1–120s).
 
-A key the one-walk lookup did not find is remembered as **absent** for
-ABSENT_DAYS (config "mem_absent"), so a run that needs `pod_log` before
-`/release-note-setup pod` made it does not walk `list_collections` every time.
-`need` lists those under `absent`, not `missing`; `--recheck` (setup) ignores
-the marks; `save` clears one.
+`pod_map` / `pod_log` (the two collections only `/release-note-setup pod` makes)
+that the one-walk lookup did not find are remembered as **absent** for
+ABSENT_DAYS (config "mem_absent"), so a run that needs `pod_log` before setup
+made it does not walk `list_collections` every time. `need` lists those under
+`absent`, not `missing`; `need --recheck` (setup) ignores the marks; `save` and
+`forget` clear one. `resolve` always looks for the keys it is given, marks or
+not. No other key is ever marked.
+
+`resolve` refuses a missing or empty collections file. After a walk that stopped
+before the last page pass `--partial`: ids found are saved, nothing is listed
+under `create` and nothing is marked absent.
 
 Keys: release_archive, pod_map, pod_log, dev_directory, pr_overrides,
 kb_ledger, kb_queue, kb_catalogue, kb_demo.
@@ -235,10 +241,17 @@ def landed(home, key, response, env_path=".env", environ=None):
 
 
 def _collections(path):
+    """The merged list_collections walk. A missing, empty or unreadable file is an
+    error, never "no collections": resolving from it would list every key under
+    `create` and setup could then make duplicate collections."""
     p = Path(path)
     if not p.exists() or p.stat().st_size == 0:
-        return []
-    raw = json.loads(p.read_text())
+        raise ValueError(f"collections file missing or empty: {p} (walk list_collections "
+                         f"first; after a walk that was cut short pass --partial)")
+    try:
+        raw = json.loads(p.read_text())
+    except ValueError as e:
+        raise ValueError(f"collections file is not JSON: {p} ({e})")
     if isinstance(raw, dict):
         raw = raw.get("collections") or raw.get("items") or raw.get("results") or []
     return [c for c in raw if isinstance(c, dict)] if isinstance(raw, list) else []
@@ -268,8 +281,18 @@ def pick(collections, name):
     return None, [c["id"] for c in hits]
 
 
-def resolve(home, keys, dump, env_path=".env", environ=None):
-    state = need(home, keys, env_path, environ)
+# Only these are ever marked absent: nothing but /release-note-setup creates them, so a
+# release run would otherwise walk for them every time. Every other collection is
+# created by the run that needs it; a mark there would hide a refused create for a week.
+ABSENT_MARKABLE = ("pod_map", "pod_log")
+
+
+def resolve(home, keys, dump, env_path=".env", environ=None, partial=False):
+    """Resolve `keys` from one walk. Absent marks are ignored for the keys given: the
+    walk is already paid for, and setup's `need --recheck` must be able to get a key
+    back under `create`. `partial` (the walk stopped before the last page): save what
+    is found, list nothing under `create`, mark nothing absent."""
+    state = need(home, keys, env_path, environ, recheck=True)
     cols = _collections(dump)
     newly, create, ambiguous = {}, [], []
     for m in state["missing"]:
@@ -284,9 +307,14 @@ def resolve(home, keys, dump, env_path=".env", environ=None):
         kb_paths.ensure(home)
         kb_paths.merge(home, {"mem": newly})
         clear_absent(home, list(newly))
-    mark_absent(home, [m["key"] for m in create])
+    not_found = create
+    if partial:
+        create = []
+    else:
+        mark_absent(home, [m["key"] for m in create if m["key"] in ABSENT_MARKABLE])
     return {"ids": {**state["ids"], **newly}, "saved": newly,
             "create": create, "ambiguous": ambiguous,
+            "not_found": [m["key"] for m in not_found], "partial": bool(partial),
             "collections_read": len(cols)}
 
 
@@ -310,6 +338,9 @@ def main(argv=None):
     p.add_argument("keys", nargs="+")
     p.add_argument("--collections", required=True,
                    help="Merged list_collections pages, {\"collections\": [...]}")
+    p.add_argument("--partial", action="store_true",
+                   help="the walk stopped before the last page (a refused call): save what "
+                        "is found, list nothing under create, mark nothing absent")
     p = sub.add_parser("save")
     p.add_argument("key")
     p.add_argument("id")
@@ -335,8 +366,9 @@ def main(argv=None):
                        "missing": [m["key"] for m in out["missing"]],
                        "absent": out["absent"], "error": None})
         elif a.cmd == "resolve":
-            out = resolve(home, a.keys, a.collections, a.env_path)
+            out = resolve(home, a.keys, a.collections, a.env_path, partial=a.partial)
             emit(out, {"ok": True, "action": "resolve", "saved": sorted(out["saved"]),
+                       "partial": out["partial"],
                        "create": [m["key"] for m in out["create"]],
                        "ambiguous": [m["key"] for m in out["ambiguous"]], "error": None})
         elif a.cmd == "save":
@@ -358,6 +390,7 @@ def main(argv=None):
             dropped = (cfg.get("mem") or {}).pop(a.key, None)
             if dropped is not None:
                 kb_paths.save(home, cfg)
+            clear_absent(home, [a.key])
             emit({"forgot": {a.key: dropped}},
                  {"ok": True, "action": "forget", "key": a.key,
                   "was_saved": dropped is not None, "error": None})

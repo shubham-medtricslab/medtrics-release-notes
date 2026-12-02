@@ -92,7 +92,7 @@ The preview's **PR discovery** block lists the tickets that need a human (`flagg
 
 2. Perform the write with the Mem MCP:
    - create → `create_note({content, collection_ids: [<collection uuid>]})`
-   - update → `update_note({note_id, content, version})` — pass the `version` from the write verbatim. A version-conflict error means someone edited the note during the run; skip that write and mention it.
+   - update → `update_note({note_id, content, version})` — pass the `version` from the write verbatim; when the write has none (a dump from `list_notes` never has one), read it with `get_note` first (`mem-calls` rule 1c). A version-conflict error means someone edited the note during the run; skip that write and mention it.
 
 3. Re-dump the collection (Step 2-pre again — or edit the saved dump in place: **replace** the entry with the same note `id` after an update, add the new note after a create, never append a duplicate id) and **re-run Step 2** with `--pr-overrides`, then Steps 4–9, then show the preview again. The recorded ticket now shows `Overrides applied: ORC-232 → PR#415`.
 
