@@ -321,12 +321,17 @@ def verify_crop(img, box, labels, pad=12, cutoff=LABEL_CUTOFF):
     if any(r["verdict"] == "MISS" for r in out):
         # The padded crop reads nothing from a small white-on-dark button ("View",
         # "Submit": run kb-20261124-2041). Read the element alone, the way OCR likes it.
-        hay2 = tight_text(img, box)
-        for i, label in enumerate(labels):
-            if out[i]["verdict"] == "MISS" and hay2:
-                r = _score(label, hay2, cutoff)
-                if r["verdict"] != "MISS":
-                    out[i] = {**r, "read": "tight"}
+        # Read as a block first, then as one line: tesseract 5.5 reads nothing as a block
+        # from a one-line button with an icon ("Approve", "View": run kb-20261201-1919).
+        for psm in TIGHT_PSMS:
+            if not any(r["verdict"] == "MISS" for r in out):
+                break
+            hay2 = tight_text(img, box, psm)
+            for i, label in enumerate(labels):
+                if out[i]["verdict"] == "MISS" and hay2:
+                    r = _score(label, hay2, cutoff)
+                    if r["verdict"] != "MISS":
+                        out[i] = {**r, "read": "tight"}
     return out
 
 
@@ -344,12 +349,14 @@ def _score(label, hay, cutoff):
 
 TIGHT_SCALE = 3          # enlarge the element this much for the second read
 TIGHT_BORDER = 10        # white margin (px before scaling) around it
+TIGHT_PSMS = ("6", "7")  # page segmentation modes tried in turn: one block, then one line
 
 
-def tight_text(img, box):
+def tight_text(img, box, psm="6"):
     """Second OCR read of one element: its own box only (1 px inside the edge), dark-on-
     light (inverted when the element is dark), stretched to full contrast, enlarged and
-    given a white margin, read as one block. "" when it cannot be read."""
+    given a white margin, read as one block (psm 6) or as one line (psm 7). "" when it
+    cannot be read."""
     import pytesseract
     from PIL import Image, ImageOps, ImageStat
     x, y, w, h = box
@@ -362,7 +369,7 @@ def tight_text(img, box):
             c = ImageOps.invert(c)
         c = ImageOps.autocontrast(c.resize((c.width * TIGHT_SCALE, c.height * TIGHT_SCALE), Image.LANCZOS))
         c = ImageOps.expand(c, border=TIGHT_BORDER * TIGHT_SCALE, fill=255)
-        return re.sub(r"\s+", " ", pytesseract.image_to_string(c, config="--psm 6")).lower()
+        return re.sub(r"\s+", " ", pytesseract.image_to_string(c, config="--psm " + psm)).lower()
     except Exception:                       # noqa: BLE001 - a failed second read is just a miss
         return ""
 

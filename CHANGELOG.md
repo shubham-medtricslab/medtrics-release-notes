@@ -5,6 +5,13 @@ All notable changes to `medtrics-release-notes` are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.27.1] - 2026-12-02
+
+From run kb-20261201-1919 (0.27.0, three tickets, text check on).
+
+### Fixed (KB articles)
+- **Short button labels lost their ring.** After a miss, the text check reads the ringed area a second time, closely. That read treated the area as a block of text and returned nothing for a single short label such as "Approve" or "View", so the ring was dropped. One article then said the Approve button was not captured, and another lost the picture for its View step. The close read now tries a block first and a single line second, and stops at the first hit.
+
 ## [0.27.0] - 2026-11-30
 
 0.25.1 to 0.26.1 fixed screenshots that were missing. The first clean run on 0.26.1 showed the next problem: a valid screenshot in the wrong place, and a sentence that did not match its picture. Plan, decisions and the acceptance checklist: `docs/plans/KB-RIGHT-SHOT-PLAN.md`. Built as a pre-release first: it becomes the release only after a Cowork run passes the checklist.
